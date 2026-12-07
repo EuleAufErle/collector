@@ -2,6 +2,7 @@ import asyncio
 import copy
 import json
 import re
+from dataclasses import replace
 from contextlib import asynccontextmanager
 from html.parser import HTMLParser
 
@@ -231,8 +232,9 @@ def _thread_due(thread):
     return max(interval_due, thread.get("retryAt", 0))
 
 
-def _next_thread(threads):
-    candidates = (thread for thread in threads.values() if thread["revision"] != thread.get("completedRevision"))
+def _next_thread(threads, excluded):
+    candidates = (thread for thread in threads.values() if thread["id"] not in excluded
+                  and thread["revision"] != thread.get("completedRevision"))
     return min(candidates, key=lambda thread: (_thread_due(thread), thread["id"]), default=None)
 
 
@@ -338,6 +340,15 @@ class Imageboard:
                 occurrences, last_post, replies = self._thread_occurrences(
                     document, posts, board, thread["id"], thread.get("lastPost", 0)
                 )
+                title = ""
+                for key in self.op_fields:
+                    text = _source_text(posts[0].get(key))
+                    if text:
+                        title = " ".join(_visible_post_text(text).split())[:120]
+                        if title:
+                            break
+                if title:
+                    occurrences = [replace(item, metadata={**item.metadata, "threadTitle": title}) for item in occurrences]
                 snapshot_lags = _nonnegative_integer(replies) and replies < thread["replies"]
                 thread["validators"] = _validators(response)
                 thread["lastPost"] = last_post
@@ -363,7 +374,18 @@ class Imageboard:
             thread["error"] = str(error) or type(error).__name__
             return []
 
-    async def scan(self, scope_key, cursor, *, timeout_s=None):
+    async def thread_exists(self, board, thread_id, *, timeout_s):
+        if board not in self.scopes or not _positive_integer(thread_id):
+            raise ValueError(f"{self.namespace}: invalid thread probe")
+        try:
+            async with asyncio.timeout(timeout_s), self._response(self._thread_url(board, thread_id), headers={}):
+                return True
+        except SourceError as error:
+            if error.kind == "unavailable":
+                return False
+            raise
+
+    async def scan(self, scope_key, cursor, *, timeout_s=None, excluded_threads=()):
         if scope_key not in self.scopes:
             raise ValueError(f"{self.namespace}: unknown scope {scope_key}")
         if cursor is not None and cursor.get("threadInclude", []) == self._thread_include:
@@ -372,7 +394,7 @@ class Imageboard:
             state = {"nextListAt": 0, "threads": {}}
             if self._thread_include:
                 state["threadInclude"] = self._thread_include.copy()
-        thread = _next_thread(state["threads"])
+        thread = _next_thread(state["threads"], excluded_threads)
         now = self._now()
         thread_is_due = thread is not None and _thread_due(thread) <= now
         occurrences = []
@@ -384,7 +406,7 @@ class Imageboard:
             state["lastAction"] = "thread"
 
         next_at = state["nextListAt"]
-        thread = _next_thread(state["threads"])
+        thread = _next_thread(state["threads"], excluded_threads)
         if thread is not None:
             next_at = min(next_at, _thread_due(thread))
         warning = next((item["error"] for item in state["threads"].values() if item.get("error")), None)

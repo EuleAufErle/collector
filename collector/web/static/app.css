@@ -76,6 +76,11 @@ body {
   .cp .cp-grid[data-scale="2"] { --cp-tile-columns: 2; }
   .cp .cp-tile-scale { display: flex; gap: 4px; }
   .cp .cp-tile-scale button { min-width: 36px; font-size: 18px; }
+  .cp .cp-thread { padding: 8px 0; }
+  .cp .cp-thread summary { cursor: pointer; overflow-wrap: anywhere; }
+  .cp .cp-thread summary small { display: block; margin-top: 2px; }
+  .cp .cp-thread p { margin: 8px 0; }
+  .cp .cp-thread > a { display: inline-block; margin: 0 10px 4px 0; }
   .cp .cp-batch-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .cp .cp-tile-wrapper { position: relative; min-width: 0; }
   .cp .cp-tile-wrapper .cp-tile { width: 100%; }

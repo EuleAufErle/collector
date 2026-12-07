@@ -1,4 +1,4 @@
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 INITIAL_SCHEMA = """
   CREATE TABLE scan_scopes (
@@ -161,4 +161,19 @@ RESTORATION_SCHEMA = """
     error TEXT
   ) STRICT;
   CREATE INDEX media_restores_pending ON media_restores (requested_at) WHERE state = 'pending';
+"""
+
+THREAD_QUEUE_SCHEMA = """
+  CREATE TABLE thread_controls (
+    namespace TEXT NOT NULL,
+    board TEXT NOT NULL,
+    thread_id INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('paused', 'canceling', 'purging', 'expired_pending', 'canceled', 'expired')),
+    changed_at INTEGER NOT NULL,
+    next_check_at INTEGER NOT NULL,
+    PRIMARY KEY(namespace, board, thread_id)
+  ) STRICT;
+  CREATE INDEX media_occurrences_thread ON media_occurrences (
+    namespace, json_extract(metadata_json, '$.board'), json_extract(metadata_json, '$.thread')
+  );
 """

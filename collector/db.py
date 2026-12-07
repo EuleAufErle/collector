@@ -3,14 +3,15 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-from .schema import INITIAL_SCHEMA, RESTORATION_SCHEMA, RETENTION_SCHEMA, SCHEMA_VERSION
+from .schema import INITIAL_SCHEMA, RESTORATION_SCHEMA, RETENTION_SCHEMA, SCHEMA_VERSION, THREAD_QUEUE_SCHEMA
+from .thread_queue import THREAD_FIELDS, THREAD_JOIN, ThreadQueue
 
 
 JOB_COLUMNS = """
     j.id, j.queued_at, j.attempts, j.staged_hash, j.staged_size, j.staged_media_type,
     j.staged_temp_name, o.source_id, o.source_type, o.namespace, o.locator_json,
-    o.expected_size AS size, o.expected_media_type AS media_type
-"""
+    o.expected_size AS size, o.expected_media_type AS media_type, {thread_fields}
+""".format(thread_fields=THREAD_FIELDS)
 
 SOURCE_ENABLED = """EXISTS (
     SELECT 1 FROM scan_scopes AS s WHERE s.source_id = o.source_id AND s.enabled = 1
@@ -59,6 +60,7 @@ class CollectorDB:
         location = Path(path).resolve().as_uri() + "?mode=ro" if readonly else path
         self._db = sqlite3.connect(location, timeout=5, isolation_level=None, uri=readonly)
         self._db.row_factory = sqlite3.Row
+        self.threads = ThreadQueue(self._db)
         self._db.execute("PRAGMA foreign_keys = ON")
         if not readonly:
             self._db.execute("PRAGMA synchronous = FULL")
@@ -83,7 +85,7 @@ class CollectorDB:
                 return
             if version < 0 or version > SCHEMA_VERSION:
                 raise ValueError(f"Unsupported database schema version: {version}")
-            scripts = (INITIAL_SCHEMA, RETENTION_SCHEMA, RESTORATION_SCHEMA)
+            scripts = (INITIAL_SCHEMA, RETENTION_SCHEMA, RESTORATION_SCHEMA, THREAD_QUEUE_SCHEMA)
             for script in scripts[version:]:
                 for statement in script.split(";"):
                     if statement.strip():
@@ -129,7 +131,9 @@ class CollectorDB:
         return self._db.execute(f"""
             SELECT count(*) FROM download_jobs AS j
             JOIN media_occurrences AS o ON o.id = j.occurrence_id
+            LEFT JOIN thread_controls t ON {THREAD_JOIN}
             WHERE j.state IN ('waiting', 'downloading', 'staged')
+                AND t.state IS NULL
                 AND (j.state <> 'waiting' OR {SOURCE_ENABLED})
                 AND o.source_id NOT IN (SELECT value FROM json_each(?))
         """, (_json(tuple(paused_sources)),)).fetchone()[0]
@@ -145,8 +149,15 @@ class CollectorDB:
                 raise ValueError(f"Unknown scan scope: {source_id}/{scope_key}")
 
             available = queue_limit - self.pending_count(paused_sources)
+            controls = {row["thread_id"]: row["state"] for row in self._db.execute("""
+                SELECT thread_id, state FROM thread_controls WHERE namespace = ? AND board = ?
+            """, (identity["namespace"], scope_key))}
             for index in range(offset, len(occurrences)):
                 occurrence = occurrences[index]
+                thread_id = occurrence.metadata.get("thread")
+                state = controls.get(thread_id) if isinstance(thread_id, int) else None
+                if state and state != "paused":
+                    continue
                 prior = self._db.execute(f"""
                     SELECT o.source_id, j.state, {SOURCE_ENABLED} AS active
                     FROM media_occurrences AS o JOIN download_jobs AS j ON j.occurrence_id = o.id
@@ -154,7 +165,7 @@ class CollectorDB:
                 """, (identity["namespace"], occurrence.external_key)).fetchone()
                 rebind = prior and not prior["active"] and prior["state"] in ("waiting", "failed", "unavailable")
                 needs_slot = not prior or (rebind and prior["state"] == "waiting")
-                if needs_slot and available <= 0:
+                if needs_slot and available <= 0 and state != "paused":
                     return False, index
 
                 owner = prior["source_id"] if prior and not rebind else source_id
@@ -169,7 +180,7 @@ class CollectorDB:
                         INSERT INTO download_jobs (occurrence_id, state, next_at, queued_at)
                         VALUES (?, 'waiting', ?, ?)
                     """, (occurrence_id, now, now))
-                if needs_slot:
+                if needs_slot and state != "paused":
                     available -= 1
 
             self._db.execute("""
@@ -205,7 +216,9 @@ class CollectorDB:
 
         candidates = f"""FROM download_jobs AS j
             JOIN media_occurrences AS o ON o.id = j.occurrence_id
+            LEFT JOIN thread_controls t ON {THREAD_JOIN}
             WHERE j.state = 'waiting' AND j.next_at <= ? AND {SOURCE_ENABLED}
+                AND t.state IS NULL
                 AND o.source_id IN (SELECT value FROM json_each(?))
         """
         params = (now, _json(active_source_ids))
@@ -228,23 +241,26 @@ class CollectorDB:
         if not result.rowcount:
             raise ValueError(f"Download job {job_id} is not active")
 
-    def get_staged(self):
+    def get_staged(self, *, include_blocked=True):
         rows = self._db.execute(f"""
             SELECT {JOB_COLUMNS} FROM download_jobs AS j
             JOIN media_occurrences AS o ON o.id = j.occurrence_id
-            WHERE j.state = 'staged' ORDER BY j.id
-        """)
+            LEFT JOIN thread_controls t ON {THREAD_JOIN}
+            WHERE j.state = 'staged' AND (? OR t.state IS NULL) ORDER BY j.id
+        """, (include_blocked,))
         return [_job_from_row(row) for row in rows]
 
     def finish(self, job_id, media, now):
         with self._transaction():
-            job = self._db.execute("""
-                SELECT j.occurrence_id, o.source_id FROM download_jobs AS j
+            job = self._db.execute(f"""
+                SELECT j.occurrence_id, o.source_id, o.namespace, {THREAD_FIELDS} FROM download_jobs AS j
                 JOIN media_occurrences AS o ON o.id = j.occurrence_id
                 WHERE j.id = ? AND j.state = 'staged' AND j.staged_hash = ? AND j.staged_size = ?
             """, (job_id, media["hash"], media["size"])).fetchone()
             if job is None:
                 raise ValueError(f"Download job {job_id} has no matching staged file")
+            if self.threads.state((job["namespace"], job["board"], job["thread_id"])):
+                return None
 
             self._db.execute("""
                 INSERT INTO media (blake3, size, media_type, storage_key, first_saved_at, owner_source_id)

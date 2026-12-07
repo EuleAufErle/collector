@@ -15,6 +15,7 @@ from starlette.routing import Route
 
 from ..db import CollectorDB
 from ..source import now_ms
+from ..thread_queue import ThreadQueue
 from .media import MediaFiles
 from .export import archived_download, export_response
 
@@ -174,10 +175,10 @@ def _write_review(conn, media_id, version, value, now):
 
 
 class Catalog:
-    def __init__(self, data_dir: Path, protect_relevant: bool = False):
+    def __init__(self, data_dir: Path, protect_relevant: bool = False, ffmpeg_path: Path | None = None):
         self.data_dir = Path(data_dir).resolve()
         self.db_path = self.data_dir / "collector.sqlite"
-        self.files = MediaFiles(self.data_dir)
+        self.files = MediaFiles(self.data_dir, ffmpeg_path)
         self.protect_relevant = protect_relevant
 
     def routes(self):
@@ -190,6 +191,7 @@ class Catalog:
             Route("/api/media/{media_id:int}/tags", self.tags, methods=["PUT"]),
             Route("/api/media/{media_id:int}/restore", self.restore, methods=["POST"]),
             Route("/api/status", self.status, methods=["GET"]),
+            Route("/api/threads/{namespace}/{board}/{thread_id:int}", self.thread_action, methods=["POST"]),
             Route("/media/{media_id:int}/preview", self.preview, methods=["GET", "HEAD"]),
             Route("/media/{media_id:int}/content", self.content, methods=["GET", "HEAD"]),
             Route("/media/{media_id:int}/download", self.download, methods=["GET", "HEAD"]),
@@ -469,6 +471,7 @@ class Catalog:
     def status(self, _request):
         with closing(CollectorDB(self.db_path, readonly=True)) as db:
             status = db.status(now_ms())
+            status["threads"] = db.threads.list()
         try:
             status["freeBytes"] = shutil.disk_usage(self.files.media_dir).free
         except OSError:
@@ -481,6 +484,28 @@ class Catalog:
         for pause in status["pauses"]:
             pause["error"] = "Source temporarily paused"
         return JSONResponse(status)
+
+    async def thread_action(self, request):
+        namespace, board, thread_id = (request.path_params[field] for field in ("namespace", "board", "thread_id"))
+        if namespace not in {"4chan", "2ch"} or not re.fullmatch(r"[a-z0-9]{1,16}", board) or not _integer(thread_id, 1):
+            return _error("Thread not found", 404)
+        try:
+            data = await _json_body(request)
+            if not isinstance(data, dict) or data.keys() != {"action"} or data["action"] not in (
+                "pause", "resume", "cancel", "purge",
+            ):
+                raise _InvalidBody("Invalid thread action")
+        except _InvalidBody as error:
+            return _error(str(error), error.status)
+        return await run_in_threadpool(self._thread_action, (namespace, board, thread_id), data["action"])
+
+    def _thread_action(self, key, action):
+        with self._connect(writable=True) as conn:
+            state = ThreadQueue(conn).set_action(key, action)
+        if state is None:
+            return _error("Thread status has changed", 409)
+        log.info("thread_action namespace=%s board=%s thread=%s action=%s", *key, action)
+        return JSONResponse({"state": state}, status_code=202)
 
     def _file_record(self, media_id):
         if not _integer(media_id, 1):

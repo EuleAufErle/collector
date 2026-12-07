@@ -9,9 +9,15 @@ from blake3 import blake3
 from .config import DEFAULT_ORIGINALS_LIMIT_BYTES
 from .source import now_ms
 from .storage import BLAKE3_HASH, _file_io, _matches_content, _sync_directory
+from .thread_queue import THREAD_JOIN
 
 
 log = logging.getLogger(__name__)
+
+THREAD_PURGE_PENDING = f"""EXISTS (
+    SELECT 1 FROM media_occurrences o JOIN thread_controls t ON {THREAD_JOIN}
+    WHERE o.media_id = m.id AND t.state = 'purging'
+)"""
 
 
 def archive_path(directory: Path, archive_id: int) -> Path:
@@ -183,9 +189,10 @@ class Retention:
         self.connection.execute('UPDATE retention_archives SET cleaned = 1 WHERE id = ?', (archive_id,))
 
     def _eligible(self, source_id):
-        return self.connection.execute("""
+        return self.connection.execute(f"""
             SELECT m.*, r.is_relevant FROM media m LEFT JOIN media_review r ON r.media_id = m.id
             WHERE m.owner_source_id = ? AND m.retention_state = 'original' AND m.archive_id IS NULL
+                AND NOT {THREAD_PURGE_PENDING}
                 AND (? = 0 OR r.is_relevant IS NOT 1)
             ORDER BY (m.deletion_requested_at IS NULL),
                 CASE r.is_relevant WHEN 0 THEN 0 WHEN 1 THEN 2 ELSE 1 END,
@@ -218,7 +225,10 @@ class Retention:
             await self._discard(archive_id)
             raise
         with self.db._transaction():
-            invalid = self._protected(archive_id) or (manual and self.connection.execute("""
+            pending_purge = self.connection.execute(f"""
+                SELECT 1 FROM media m WHERE m.archive_id = ? AND {THREAD_PURGE_PENDING} LIMIT 1
+            """, (archive_id,)).fetchone()
+            invalid = pending_purge or self._protected(archive_id) or (manual and self.connection.execute("""
                 SELECT 1 FROM media WHERE archive_id = ? AND deletion_requested_at IS NULL LIMIT 1
             """, (archive_id,)).fetchone() is not None)
             if not invalid:
@@ -278,11 +288,11 @@ class Retention:
         return total <= limit
 
     async def restore_pending(self):
-        requests = self.connection.execute("""
+        requests = self.connection.execute(f"""
             SELECT m.*, a.state AS archive_state
             FROM media_restores r JOIN media m ON m.id = r.media_id
             LEFT JOIN retention_archives a ON a.id = m.archive_id
-            WHERE r.state = 'pending' ORDER BY r.requested_at, m.id LIMIT 4
+            WHERE r.state = 'pending' AND NOT {THREAD_PURGE_PENDING} ORDER BY r.requested_at, m.id LIMIT 4
         """).fetchall()
         for media in requests:
             media_id, source_id, archive_id = media['id'], media['owner_source_id'], media['archive_id']

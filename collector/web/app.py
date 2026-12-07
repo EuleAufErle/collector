@@ -30,6 +30,7 @@ class WebSettings:
     key_hash: str
     protect_relevant: bool = False
     log_level: str = 'INFO'
+    ffmpeg_path: Path | None = None
 
 
 def read_web_settings(config_path: Path, data_override: Path | None = None) -> WebSettings:
@@ -53,7 +54,14 @@ def read_web_settings(config_path: Path, data_override: Path | None = None) -> W
         if not isinstance(data_dir, str) or not data_dir.strip():
             raise ValueError('set data_dir in the config or specify --data-dir DIRECTORY')
         data_override = config_path.resolve().parent / data_dir
-    return WebSettings(data_override.resolve(), login, key_hash, protect_relevant(config), log_level(config))
+    ffmpeg = web.get('ffmpeg_path')
+    if ffmpeg is not None:
+        if not isinstance(ffmpeg, str) or not ffmpeg.strip():
+            raise ValueError('web.ffmpeg_path must be a non-empty path to the FFmpeg executable')
+        ffmpeg = (config_path.resolve().parent / ffmpeg).resolve()
+        if not ffmpeg.is_file():
+            raise ValueError(f'FFmpeg executable not found: {ffmpeg}')
+    return WebSettings(data_override.resolve(), login, key_hash, protect_relevant(config), log_level(config), ffmpeg)
 
 
 def create_app(settings: WebSettings, *, initialize_sessions: bool = True):
@@ -68,7 +76,7 @@ def create_app(settings: WebSettings, *, initialize_sessions: bool = True):
     auth = Auth(settings.login, settings.key_hash, settings.data_dir / 'web-sessions.sqlite')
     if initialize_sessions:
         auth.initialize()
-    catalog = Catalog(settings.data_dir, settings.protect_relevant)
+    catalog = Catalog(settings.data_dir, settings.protect_relevant, settings.ffmpeg_path)
 
     async def home(request: Request):
         return HTMLResponse(shell.replace('{{csrf}}', html.escape(request.state.csrf_token, quote=True)))

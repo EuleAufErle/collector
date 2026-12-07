@@ -2,11 +2,13 @@ import asyncio
 import logging
 import random
 
+from .adapters.fourchan import Imageboard
 from .config import Config
 from .db import CollectorDB
-from .retention import Retention
-from .source import now_ms
+from .retention import Retention, _remove_paths, original_path
+from .source import SourceError, now_ms
 from .storage import LocalStorage
+from .thread_queue import CHECK_INTERVAL_MS, thread_key
 
 
 _BLOCKED_MS = 3_600_000
@@ -37,8 +39,10 @@ class CollectorService:
         self._staged_retry_at: dict[int, int] = {}
         self.retention = Retention(db, storage, config)
         self._storage_lock = asyncio.Lock()
-        self._blocked_incoming: dict[int, tuple[str, int]] = {}
+        self._blocked_incoming = {}
         self._disk_low = False
+        self._fetching = set()
+        self._cleanup_retry_at = {}
 
     async def run(self) -> None:
         self.db.sync_scopes(self.config.scopes, now_ms())
@@ -53,6 +57,27 @@ class CollectorService:
             tasks.create_task(self._scan_loop())
             tasks.create_task(self._download_loop())
             tasks.create_task(self._retention_loop())
+            tasks.create_task(self._thread_monitor())
+
+    async def _thread_monitor(self):
+        while True:
+            for row in self.db.threads.due_probes(now_ms()):
+                namespace, board, thread_id = thread_key(row)
+                adapter = next((source.adapter for source in self.config.sources.values()
+                                if isinstance(source.adapter, Imageboard) and source.adapter.namespace == namespace
+                                and board in source.adapter.scopes), None)
+                delay = CHECK_INTERVAL_MS
+                gone = False
+                if adapter is not None:
+                    try:
+                        gone = not await adapter.thread_exists(board, thread_id, timeout_s=self.config.scan_timeout_s)
+                    except (OSError, TimeoutError, SourceError) as error:
+                        delay = max(delay, _retry_after(error), _BLOCKED_MS if getattr(error, 'kind', '') == 'blocked' else 0)
+                        self.log.warning('thread_probe_retry namespace=%s board=%s thread=%s error=%s',
+                                         namespace, board, thread_id, _message(error))
+                if self.db.threads.record_probe(row, gone=gone, delay=delay) and gone:
+                    self.log.info('paused_thread_expired namespace=%s board=%s thread=%s', *thread_key(row))
+            await asyncio.sleep(max(self.tick_s, 2))
 
     async def _retention_loop(self) -> None:
         while True:
@@ -60,8 +85,8 @@ class CollectorService:
                 await self.retention.recover()
                 await self.retention.restore_pending()
                 for source_id in self.config.sources:
-                    required = max((size for owner, size in self._blocked_incoming.values()
-                                    if owner == source_id), default=0)
+                    required = max((size for owner, size, key in self._blocked_incoming.values()
+                                    if owner == source_id and not self.db.threads.state(key)), default=0)
                     await self.retention.maintain(source_id, incoming=required)
             await asyncio.sleep(max(self.tick_s, 2))
 
@@ -99,8 +124,11 @@ class CollectorService:
                 scope = scopes[0]
                 source = self.config.sources[scope['source_id']]
                 try:
+                    options = {}
+                    if isinstance(source.adapter, Imageboard):
+                        options['excluded_threads'] = self.db.threads.excluded(scope['namespace'], scope['scope_key'])
                     result = await source.adapter.scan(
-                        scope['scope_key'], scope['cursor'], timeout_s=self.config.scan_timeout_s,
+                        scope['scope_key'], scope['cursor'], timeout_s=self.config.scan_timeout_s, **options,
                     )
                 except Exception as error:
                     blocked = getattr(error, 'kind', None) == 'blocked'
@@ -133,18 +161,22 @@ class CollectorService:
                 await asyncio.sleep(self.tick_s)
 
     async def _download_loop(self) -> None:
-        workers: dict[int, asyncio.Task] = {}
+        workers = {}
         async with asyncio.TaskGroup() as tasks:
             while True:
-                workers = {job_id: task for job_id, task in workers.items() if not task.done()}
+                workers = {job_id: worker for job_id, worker in workers.items() if not worker[0].done()}
+                for job_id, (task, key) in workers.items():
+                    if not task.cancelling() and job_id in self._fetching and self.db.threads.state(key):
+                        task.cancel()
+                await self._clean_threads({key for _, key in workers.values()})
                 now = now_ms()
                 capacity = self.config.download_concurrency - len(workers)
-                staged = (job for job in self.db.get_staged()
+                staged = (job for job in self.db.get_staged(include_blocked=False)
                           if job['id'] not in workers and self._staged_retry_at.get(job['id'], 0) <= now)
                 for job in staged:
                     if capacity == 0:
                         break
-                    workers[job['id']] = tasks.create_task(self._finish_staged(job))
+                    workers[job['id']] = (tasks.create_task(self._finish_staged(job)), thread_key(job))
                     capacity -= 1
 
                 if capacity > 0 and await self.storage.free_bytes() > self.config.min_free_bytes:
@@ -153,12 +185,13 @@ class CollectorService:
                                   if self._paused.get(source.adapter.namespace, 0) <= now
                                   and source_id not in self.retention.paused]
                     for job in self.db.get_pending(now, source_ids, capacity):
-                        workers[job['id']] = tasks.create_task(self._download(job))
+                        workers[job['id']] = (tasks.create_task(self._download(job)), thread_key(job))
                 await asyncio.sleep(self.tick_s)
 
     async def _download(self, job: dict) -> None:
         adapter = self.config.sources[job['source_id']].adapter
         stage = None
+        self._fetching.add(job['id'])
         try:
             async with asyncio.timeout(self.config.download_timeout_s):
                 async with adapter.open_media(job['locator']) as media:
@@ -176,13 +209,76 @@ class CollectorService:
                 await self.storage.discard(stage['temp_name'])
             self._fail_download(job, error)
             return
+        finally:
+            self._fetching.discard(job['id'])
 
         self.db.stage(job['id'], stage)
         await self._finish_staged(dict(job, stage=stage))
 
     async def _finish_staged(self, job: dict) -> None:
         async with self._storage_lock:
+            if self.db.threads.state(thread_key(job)):
+                return
             await self._publish_staged(job)
+
+    async def _clean_threads(self, active):
+        for control in self.db.threads.pending_cleanup():
+            key = thread_key(control)
+            if key in active or self._cleanup_retry_at.get(key, 0) > now_ms():
+                continue
+            async with self._storage_lock:
+                try:
+                    rows = self.db.threads.cleanup_rows(key, control['state'])
+                    # A web request can escalate cancel to purge while a cleanup awaits disk I/O.
+                    for row in rows:
+                        if row['staged_temp_name']:
+                            await self.storage.discard(row['staged_temp_name'])
+                    if self.db.threads.state(key) != control['state']:
+                        continue
+                    self._commit_thread_cleanup(control, rows)
+                    self._cleanup_retry_at.pop(key, None)
+                    self.log.info('thread_cleanup state=%s namespace=%s board=%s thread=%s occurrences=%s',
+                                  control['state'], *key, len(rows))
+                except (OSError, ValueError, RuntimeError) as error:
+                    self._cleanup_retry_at[key] = now_ms() + _DISK_RETRY_MS
+                    self.log.warning('thread_cleanup_deferred namespace=%s board=%s thread=%s error=%s',
+                                     *key, _message(error))
+
+    def _commit_thread_cleanup(self, control, rows):
+        key = thread_key(control)
+        directory = self.storage.media_dir.parent
+        connection = self.db._db
+        with self.db._transaction():
+            if self.db.threads.state(key) != control['state']:
+                return
+            originals = {row['media_id']: row for row in rows if row['media_id'] is not None}
+            hashes = {row['staged_hash'] for row in rows if row['staged_hash']}
+            self.db.threads.forget(rows)
+            for media_id, row in originals.items():
+                if connection.execute("SELECT 1 FROM media_occurrences WHERE media_id = ?", (media_id,)).fetchone():
+                    continue
+                digest = row['blake3']
+                preview = directory / 'web-previews' / 'v1' / digest[:2] / f'{digest}.webp'
+                paths = [original_path(directory, row)]
+                if preview.resolve() == preview:
+                    paths.append(preview)
+                _remove_paths(paths)
+                self.db.threads.forget_media(media_id)
+            for digest in hashes:
+                referenced = connection.execute("""
+                    SELECT 1 FROM media WHERE blake3 = ?
+                    UNION ALL SELECT 1 FROM download_jobs WHERE staged_hash = ? LIMIT 1
+                """, (digest, digest)).fetchone()
+                if not referenced:
+                    _remove_paths([original_path(directory, {'blake3': digest,
+                                                            'storage_key': f'blake3/{digest[:2]}/{digest}'})])
+            state = 'expired' if control['state'] == 'expired_pending' else 'canceled'
+            connection.execute("""
+                UPDATE thread_controls SET state = ? WHERE namespace = ? AND board = ? AND thread_id = ?
+            """, (state, *key))
+        for row in rows:
+            self._blocked_incoming.pop(row['job_id'], None)
+            self._staged_retry_at.pop(row['job_id'], None)
 
     async def _publish_staged(self, job: dict) -> None:
         stage = job['stage']
@@ -197,10 +293,12 @@ class CollectorService:
                 self.log.warning('download_exceeds_quota job=%s source=%s bytes=%s', job['id'], source_id, stage['size'])
                 return
             if not await self.retention.maintain(source_id, incoming=stage['size']):
-                self._blocked_incoming[job['id']] = (source_id, stage['size'])
+                self._blocked_incoming[job['id']] = (source_id, stage['size'], thread_key(job))
                 self._staged_retry_at[job['id']] = now_ms() + 2000
                 return
         self._blocked_incoming.pop(job['id'], None)
+        if self.db.threads.state(thread_key(job)):
+            return
         try:
             if existing in ('archived', 'deleted'):
                 digest = stage['hash']
@@ -218,8 +316,9 @@ class CollectorService:
             self._fail_download(job, error)
             return
         media_id = self.db.finish(job['id'], media, now_ms())
-        self.log.info('media_linked job=%s source=%s media=%s bytes=%s storage=%s',
-                      job['id'], source_id, media_id, media['size'], existing or 'original')
+        if media_id is not None:
+            self.log.info('media_linked job=%s source=%s media=%s bytes=%s storage=%s',
+                          job['id'], source_id, media_id, media['size'], existing or 'original')
         self._staged_retry_at.pop(job['id'], None)
 
     def _fail_download(self, job: dict, error: Exception) -> None:

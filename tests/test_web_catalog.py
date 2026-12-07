@@ -6,6 +6,7 @@ import zipfile
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 try:
     import httpx
@@ -113,6 +114,42 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         item = (await self.client.get(f"/api/media/{archived}")).json()
         self.assertEqual(item["restore_state"], "pending")
         self.assertEqual((await self.client.post(f"/api/media/{active}/restore")).status_code, 409)
+
+    async def test_thread_status_and_actions_are_scoped_to_board(self):
+        first, _ = self._media(b"queued one", board="po")
+        second, _ = self._media(b"queued two", board="wg")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("""
+                INSERT INTO download_jobs (occurrence_id, state, next_at, queued_at)
+                SELECT id, 'waiting', 1, 1 FROM media_occurrences WHERE media_id IN (?, ?)
+            """, (first, second))
+        response = await self.client.post("/api/threads/4chan/po/42", json={"action": "pause"})
+        self.assertEqual(response.status_code, 202)
+        threads = (await self.client.get("/api/status")).json()["threads"]
+        self.assertEqual({item["board"]: item["state"] for item in threads}, {"po": "paused", "wg": "active"})
+        self.assertEqual((await self.client.post("/api/threads/2ch/po/42", json={"action": "purge"})).status_code, 409)
+        self.assertEqual((await self.client.post("/api/threads/4chan/po/42", json={"action": "resume"})).json(),
+                         {"state": "active"})
+
+    async def test_video_preview_follows_video_decoder_and_reuses_cache(self):
+        media_id, _ = self._media(b"\x1a\x45\xdf\xa3\x42\x82\x84webm", media_type="video/webm")
+        catalog = Catalog(self.root, ffmpeg_path=Path("configured-ffmpeg"))
+
+        def decode(_, path, format_name):
+            self.assertEqual(format_name, "matroska")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (4, 3), "blue").save(path, "WEBP")
+            return path.stat()
+
+        app = Starlette(routes=catalog.routes())
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://collector.test") as client:
+            with patch.object(catalog.files, "_generate_video", side_effect=decode) as generator:
+                url = f"/media/{media_id}/preview"
+                first = await client.get(url)
+                second = await client.get(url)
+            self.assertEqual(first.headers["content-type"], "image/webp")
+            self.assertEqual(first.content, second.content)
+            self.assertEqual(generator.call_count, 1)
 
     async def test_reviews_and_tag_sessions_are_versioned(self):
         media, _ = self._media(b"file", source_url="javascript:alert(1)")

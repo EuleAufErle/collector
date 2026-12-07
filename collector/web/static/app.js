@@ -661,8 +661,80 @@ function scopeStatus(scope, pauses) {
   return scope.lastSuccessAt ? ['Опрос по расписанию', 'yes'] : ['Ожидает опроса', 'new'];
 }
 
+const threadStates = {
+  active: 'В очереди', paused: 'На паузе', canceling: 'Очищаем очередь',
+  purging: 'Удаляем оригиналы', expired_pending: 'Тред закрыт, очищаем очередь',
+};
+
+function drawThreadQueue(threads) {
+  const container = find('[data-thread-queue]');
+  const open = new Set([...container.querySelectorAll('details[open]')].map(row => row.dataset.thread));
+  container.replaceChildren(...threads.map(thread => {
+    const key = [thread.namespace, thread.board, thread.thread_id].join('/');
+    const row = el('details', undefined, 'cp-thread');
+    row.dataset.thread = key;
+    row.open = open.has(key);
+    const summary = el('summary');
+    summary.append(el('strong', thread.title || 'Тред #' + thread.thread_id),
+      el('small', source(thread.namespace, thread.board) + ' · #' + thread.thread_id + ' · ' + threadStates[thread.state]));
+    row.append(summary);
+    const counts = el('p', 'Сообщений: ' + thread.posts + ' · Ожидает: ' + thread.waiting
+      + ' · Скачивается: ' + thread.downloading + ' · Готово к сохранению: ' + thread.staged);
+    row.append(counts);
+    const board = encodeURIComponent(thread.board);
+    const threadId = encodeURIComponent(thread.thread_id);
+    const link = el('a', 'Открыть тред');
+    link.href = thread.namespace === '4chan'
+      ? 'https://boards.4chan.org/' + board + '/thread/' + threadId
+      : 'https://2ch.org/' + board + '/res/' + threadId + '.html';
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    row.append(link);
+    if (thread.state === 'active' || thread.state === 'paused') {
+      const menu = el('select');
+      menu.setAttribute('aria-label', 'Действие для треда #' + thread.thread_id);
+      menu.append(new Option('Действие…', ''),
+        thread.state === 'paused' ? new Option('Возобновить', 'resume') : new Option('Приостановить', 'pause'),
+        new Option('Отменить загрузку', 'cancel'), new Option('Отменить и удалить оригиналы', 'purge'));
+      menu.addEventListener('change', () => applyThreadAction(menu, key));
+      row.append(menu);
+    }
+    return row;
+  }));
+  if (!threads.length) container.append(el('p', 'В очереди сейчас нет тредов.'));
+}
+
+async function applyThreadAction(menu, key) {
+  const action = menu.value;
+  if (!action) return;
+  if (action === 'purge' && !window.confirm(
+    'Удалить оригиналы и их записи для этого треда? Общие файлы останутся в других тредах. Архивы сохранятся.',
+  )) {
+    menu.value = '';
+    return;
+  }
+  menu.disabled = true;
+  menu.blur();
+  try {
+    await request('/api/threads/' + key.split('/').map(encodeURIComponent).join('/'), {
+      method: 'POST', body: { action },
+    });
+    gallery.stale = true;
+    setFeedback('[data-thread-feedback]', action === 'resume' ? 'Сбор возобновлён.' : 'Команда передана сборщику.');
+    await loadStatus();
+  } catch (error) {
+    if (error.name !== 'AbortError') setFeedback('[data-thread-feedback]', 'Не удалось выполнить команду.', true);
+  } finally {
+    menu.disabled = false;
+    menu.value = '';
+  }
+}
+
 function drawStatus(status) {
   const queue = status.queue || {};
+  if (!find('[data-thread-queue]').contains(document.activeElement) || document.activeElement.tagName !== 'SELECT') {
+    drawThreadQueue(status.threads || []);
+  }
   const totals = [
     [queue.waiting || 0, 'В очереди'],
     [(queue.downloading || 0) + (queue.staged || 0), 'Скачивается'],
@@ -879,3 +951,4 @@ window.addEventListener('hashchange', () => route({ focus: true }));
 
 route();
 if (page !== 'sources') loadStatus();
+setInterval(() => { if (page === 'sources' && !document.hidden) loadStatus(); }, 8000);

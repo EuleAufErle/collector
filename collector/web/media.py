@@ -1,6 +1,8 @@
+import logging
 import os
 import re
 import stat
+import subprocess
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -18,6 +20,8 @@ _PREVIEW_SIZE = 384
 _PREVIEW_INPUT_LIMIT = 24 * 1024**2
 _PREVIEW_PIXEL_LIMIT = 12_000_000
 _PREVIEW_FILE_LIMIT = 512 * 1024
+_VIDEO_FORMATS = {"video/mp4": "mov", "video/webm": "matroska"}
+log = logging.getLogger(__name__)
 _IMAGE_FORMATS = {
     "image/jpeg": "JPEG", "image/png": "PNG", "image/gif": "GIF",
     "image/webp": "WEBP", "image/avif": "AVIF",
@@ -84,10 +88,12 @@ def _regular_file(path):
 
 
 class MediaFiles:
-    def __init__(self, data_dir: Path):
+    def __init__(self, data_dir: Path, ffmpeg_path: Path | None = None):
         self.media_dir = data_dir / "media"
         self.preview_dir = data_dir / "web-previews" / "v1"
         self._preview_lock = Lock()
+        self._video_preview_lock = Lock()
+        self.ffmpeg_path = ffmpeg_path
 
     def _original(self, media):
         if media is None or media["retention_state"] != "original":
@@ -152,6 +158,9 @@ class MediaFiles:
                             temporary = Path(stream.name)
                             thumbnail.save(stream, "WEBP", quality=82, method=2)
             os.replace(temporary, cache_path)
+            if not source_path.is_file():
+                cache_path.unlink(missing_ok=True)
+                return None
             return self._cached(cache_path)
         except (OSError, ValueError, SyntaxError, RuntimeError, Image.DecompressionBombError):
             return None
@@ -159,23 +168,64 @@ class MediaFiles:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
+    def _generate_video(self, source, cache_path, format_name):
+        parent = cache_path.parent
+        temporary = None
+        try:
+            if parent.resolve() != parent:
+                return None
+            parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            if parent.resolve() != parent:
+                return None
+            with NamedTemporaryFile(dir=parent, suffix=".part", delete=False) as output:
+                temporary = Path(output.name)
+            for timestamp in ("0.5", "0"):
+                result = subprocess.run([
+                    str(self.ffmpeg_path), "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                    "-protocol_whitelist", "file", "-threads", "1", "-f", format_name, "-ss", timestamp,
+                    "-i", str(source), "-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", "1",
+                    "-filter_threads", "1", "-vf", f"scale={_PREVIEW_SIZE}:{_PREVIEW_SIZE}:force_original_aspect_ratio=decrease",
+                    "-c:v", "libwebp", "-f", "webp", str(temporary),
+                ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
+                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+                if result.returncode == 0 and self._cached(temporary) is not None:
+                    if not source.is_file():
+                        return None
+                    os.replace(temporary, cache_path)
+                    if not source.is_file():
+                        cache_path.unlink(missing_ok=True)
+                        return None
+                    return self._cached(cache_path)
+            log.debug("video_preview_unavailable format=%s", format_name)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            log.warning("video_preview_failed format=%s reason=%s", format_name, type(error).__name__)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        return None
+
     async def preview(self, request, media):
         original = await run_in_threadpool(self._original, media)
         if original is None:
             return _missing()
         source_path, source_info, media_type = original
         image_format = _IMAGE_FORMATS.get(media_type)
-        if image_format is None or source_info.st_size > _PREVIEW_INPUT_LIMIT:
+        video_format = _VIDEO_FORMATS.get(media_type) if self.ffmpeg_path else None
+        if not video_format and (image_format is None or source_info.st_size > _PREVIEW_INPUT_LIMIT):
             return _missing()
 
         digest = media["blake3"]
         path = self.preview_dir / digest[:2] / f"{digest}.webp"
         info = await run_in_threadpool(self._cached, path)
         if info is None:
-            async with self._preview_lock:
+            lock = self._video_preview_lock if video_format else self._preview_lock
+            async with lock:
                 info = await run_in_threadpool(self._cached, path)
                 if info is None:
-                    info = await run_in_threadpool(self._generate, source_path, path, image_format)
+                    if video_format:
+                        info = await run_in_threadpool(self._generate_video, source_path, path, video_format)
+                    else:
+                        info = await run_in_threadpool(self._generate, source_path, path, image_format)
         if info is None:
             return _missing()
         return _file_response(request, path, info, "image/webp")
