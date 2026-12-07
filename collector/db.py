@@ -3,7 +3,7 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-from .schema import INITIAL_SCHEMA, RETENTION_SCHEMA, SCHEMA_VERSION
+from .schema import INITIAL_SCHEMA, RESTORATION_SCHEMA, RETENTION_SCHEMA, SCHEMA_VERSION
 
 
 JOB_COLUMNS = """
@@ -81,9 +81,10 @@ class CollectorDB:
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if version == SCHEMA_VERSION:
                 return
-            if version not in (0, 1):
+            if version < 0 or version > SCHEMA_VERSION:
                 raise ValueError(f"Unsupported database schema version: {version}")
-            for script in (INITIAL_SCHEMA, RETENTION_SCHEMA) if version == 0 else (RETENTION_SCHEMA,):
+            scripts = (INITIAL_SCHEMA, RETENTION_SCHEMA, RESTORATION_SCHEMA)
+            for script in scripts[version:]:
                 for statement in script.split(";"):
                     if statement.strip():
                         self._db.execute(statement)

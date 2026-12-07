@@ -42,6 +42,16 @@
             <option value="video">Видео</option>
             <option value="other">Другие файлы</option>
           </select>
+          <select data-storage aria-label="Состояние хранения">
+            <option value="">В галерее</option>
+            <option value="marked">К удалению</option>
+            <option value="archived">В архиве</option>
+            <option value="deleted">Удалены</option>
+          </select>
+          <div class="cp-tile-scale" role="group" aria-label="Размер превью">
+            <button type="button" data-tile-size="-1" aria-label="Уменьшить плитки" title="Уменьшить плитки">−</button>
+            <button type="button" data-tile-size="1" aria-label="Увеличить плитки" title="Увеличить плитки">+</button>
+          </div>
         </div>
         <div class="cp-filters" role="group" aria-label="Оценка медиа">
           <button type="button" data-filter="" aria-pressed="true">Все</button>
@@ -97,7 +107,9 @@
               <a class="cp-button" data-download download hidden>
                 <span class="cp-glyph" aria-hidden="true">↓</span>Скачать
               </a>
+              <button class="cp-button" data-restore type="button" hidden>Восстановить</button>
             </div>
+            <p class="cp-feedback cp-restore-feedback" data-restore-feedback role="status" hidden></p>
           </div>
           <aside class="cp-inspector" aria-label="Оценка и метаданные файла">
             <div class="cp-review">

@@ -71,10 +71,19 @@ body {
   .cp .cp-filters button[aria-pressed="true"], .cp .cp-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); font-weight: 620; }
   .cp .cp-primary:not(:disabled):hover { filter: brightness(.92); }
   .cp .cp-primary:disabled, .cp .cp-primary:disabled:hover { background: var(--soft); border-color: var(--line); color: var(--dim); opacity: 1; }
-  .cp .cp-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 15px; }
+  .cp .cp-grid { display: grid; grid-template-columns: repeat(var(--cp-tile-columns, 3),minmax(0,1fr)); gap: 15px; }
+  .cp .cp-grid[data-scale="0"] { --cp-tile-columns: 4; }
+  .cp .cp-grid[data-scale="2"] { --cp-tile-columns: 2; }
+  .cp .cp-tile-scale { display: flex; gap: 4px; }
+  .cp .cp-tile-scale button { min-width: 36px; font-size: 18px; }
   .cp .cp-batch-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .cp .cp-tile-wrapper { position: relative; min-width: 0; }
   .cp .cp-tile-wrapper .cp-tile { width: 100%; }
+  .cp .cp-tile[data-marked="true"] { border-color: #bc7914; box-shadow: inset 0 0 0 1px #bc7914; }
+  .cp .cp-retention-badge {
+    position: absolute; right: 8px; top: 8px; padding: 3px 6px; border-radius: 5px;
+    background: #fff0cd; color: #653900; font-size: 11px; font-weight: 700;
+  }
   .cp .cp-tile-select {
     position: absolute; top: 9px; left: 9px; display: grid; place-items: center;
     width: 30px; height: 30px; background: #fff; border: 1px solid #9da3a8; border-radius: 6px;
@@ -105,6 +114,7 @@ body {
   .cp .cp-file { padding: 11px 13px; flex-wrap: wrap; }
   .cp .cp-file h1 { font: 650 16px/1.3 system-ui, sans-serif; letter-spacing: 0; overflow-wrap: anywhere; }
   .cp .cp-file p { font-size: 12px; margin-top: 4px; }
+  .cp .cp-restore-feedback { padding: 0 13px 10px; }
   .cp .cp-inspector { padding: 15px; }
   .cp .cp-review { margin-bottom: 10px; }
   .cp .cp-review-heading { display: flex; align-items: center; justify-content: space-between; gap: 7px; flex-wrap: wrap; margin-bottom: 11px; }
@@ -218,7 +228,9 @@ body {
     .cp .cp-account { padding-inline: 7px; }
     .cp .cp-workspace { padding: 15px 13px; }
     .cp .cp-heading { margin-bottom: 14px; }
-    .cp .cp-grid { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px; }
+    .cp .cp-grid { grid-template-columns: repeat(var(--cp-tile-columns, 2),minmax(0,1fr)); gap: 8px; }
+    .cp .cp-grid[data-scale="0"] { --cp-tile-columns: 3; }
+    .cp .cp-grid[data-scale="2"] { --cp-tile-columns: 1; }
     .cp .cp-footer { padding-inline: 13px; }
     .cp .cp-access-grid { grid-template-columns: 1fr; }
     .cp .cp-login { padding-block: 38px; }

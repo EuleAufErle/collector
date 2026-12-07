@@ -5,13 +5,15 @@ from pathlib import Path
 import yaml
 
 from .adapters.fourchan import FourChan
+from .adapters.twoch import TwoCh
 from .http import HttpClient
 from .source import ScopeConfig, SourceAdapter
 
 
-_ADAPTERS = {'4chan': FourChan}
+_ADAPTERS = {'4chan': FourChan, '2ch': TwoCh}
 _UNITS = {'ms': 1, 's': 1000, 'm': 60_000, 'h': 3_600_000, 'd': 86_400_000}
 _MIB = 1024 * 1024
+DEFAULT_ORIGINALS_LIMIT_BYTES = 1024 * _MIB
 
 
 class ConfigLoader(yaml.SafeLoader):
@@ -33,7 +35,7 @@ ConfigLoader.add_implicit_resolver('tag:yaml.org,2002:bool', re.compile(r'^(?:tr
 class SourceConfig:
     adapter: SourceAdapter
     poll_interval_ms: int
-    originals_limit_bytes: int = 1024 * _MIB
+    originals_limit_bytes: int = DEFAULT_ORIGINALS_LIMIT_BYTES
     removal_batch_percent: int = 20
     archive_limit_percent: int = 50
 

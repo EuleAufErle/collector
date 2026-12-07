@@ -27,15 +27,18 @@ _PAGE_COLUMNS = """
     m.id, m.media_type, m.size, m.first_saved_at, o.original_name AS name,
     o.source_type, json_extract(o.metadata_json, '$.board') AS board,
     r.is_relevant, coalesce(r.version, 0) AS review_version, m.owner_source_id,
-    m.retention_state, m.deletion_requested_at, m.retention_changed_at
+    m.retention_state, m.deletion_requested_at, m.retention_changed_at,
+    restore.state AS restore_state, restore.error AS restore_error
 """
 _PAGE_FROM = """
     FROM media AS m
     LEFT JOIN media_review AS r ON r.media_id = m.id
+    LEFT JOIN media_restores AS restore ON restore.media_id = m.id
     LEFT JOIN media_occurrences AS o ON o.id = (
         SELECT first.id FROM media_occurrences AS first
         WHERE first.media_id = m.id
           AND (:board IS NULL OR json_extract(first.metadata_json, '$.board') = :board)
+          AND (:source_type IS NULL OR first.source_type = :source_type)
         ORDER BY first.id LIMIT 1
     )
 """
@@ -185,6 +188,7 @@ class Catalog:
             Route("/api/media/{media_id:int}", self.detail, methods=["GET"]),
             Route("/api/media/{media_id:int}/review", self.review, methods=["PUT"]),
             Route("/api/media/{media_id:int}/tags", self.tags, methods=["PUT"]),
+            Route("/api/media/{media_id:int}/restore", self.restore, methods=["POST"]),
             Route("/api/status", self.status, methods=["GET"]),
             Route("/media/{media_id:int}/preview", self.preview, methods=["GET", "HEAD"]),
             Route("/media/{media_id:int}/content", self.content, methods=["GET", "HEAD"]),
@@ -210,6 +214,7 @@ class Catalog:
     def list_media(self, request):
         params = request.query_params
         q, board = params.get("q", "").strip(), params.get("board", "").strip()
+        source_type, storage = params.get("source_type", ""), params.get("storage", "")
         kind, review = params.get("kind", ""), params.get("review", "")
         limit_value = params.get("limit", "48")
         if not re.fullmatch(r"[0-9]{1,3}", limit_value) or not 1 <= int(limit_value) <= 100:
@@ -218,11 +223,21 @@ class Catalog:
             return _error("Search filter is too long or invalid")
         if kind not in {"", "image", "video", "other"} or review not in {"", "new", "yes", "no"}:
             return _error("Invalid media kind or review filter")
+        if (source_type and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", source_type)) or storage not in {
+            "", "marked", "archived", "deleted",
+        }:
+            return _error("Invalid source type or storage filter")
 
         limit = int(limit_value)
-        values = {"board": board or None, "limit": limit + 1}
-        clauses = []
-        if board:
+        states = {"": "original", "marked": "original", "archived": "archived", "deleted": "deleted"}
+        values = {"board": board or None, "source_type": source_type or None,
+                  "storage_state": states[storage], "limit": limit + 1}
+        clauses = ["m.retention_state = :storage_state"]
+        if storage == "marked":
+            clauses.append("m.deletion_requested_at IS NOT NULL")
+        elif storage == "":
+            clauses.append("m.deletion_requested_at IS NULL")
+        if board or source_type:
             clauses.append("o.id IS NOT NULL")
         if review == "new":
             clauses.append("r.media_id IS NULL")
@@ -241,6 +256,7 @@ class Catalog:
                     SELECT 1 FROM media_occurrences AS matching
                     WHERE matching.media_id = m.id
                       AND (:board IS NULL OR json_extract(matching.metadata_json, '$.board') = :board)
+                      AND (:source_type IS NULL OR matching.source_type = :source_type)
                       AND (instr(casefold(matching.original_name), :q) > 0
                            OR instr(casefold(matching.source_text), :q) > 0)
                 )
@@ -272,7 +288,7 @@ class Catalog:
     def _detail(self, conn, media_id):
         row = conn.execute(f"""
             SELECT {_PAGE_COLUMNS} {_PAGE_FROM} WHERE m.id = :id
-        """, {"board": None, "id": media_id}).fetchone()
+        """, {"board": None, "source_type": None, "id": media_id}).fetchone()
         if row is None:
             return None
 
@@ -318,6 +334,28 @@ class Catalog:
 
     async def tags(self, request):
         return await self._mutate(request, "tags")
+
+    def restore(self, request):
+        media_id = request.path_params["media_id"]
+        if not _integer(media_id, 1):
+            return _error("Media not found", 404)
+        with self._connect(writable=True) as conn:
+            row = conn.execute("""
+                SELECT m.retention_state, a.state FROM media m
+                LEFT JOIN retention_archives a ON a.id = m.archive_id WHERE m.id = ?
+            """, (media_id,)).fetchone()
+            if row is None:
+                return _error("Media not found", 404)
+            if row["retention_state"] != "archived" or row["state"] != "ready":
+                return _error("Media has no restorable archive", 409)
+            queued = conn.execute("""
+                INSERT INTO media_restores (media_id, state, requested_at) VALUES (?, 'pending', ?)
+                ON CONFLICT (media_id) DO UPDATE SET state = 'pending',
+                    requested_at = excluded.requested_at, error = NULL WHERE media_restores.state = 'failed'
+            """, (media_id, now_ms())).rowcount
+        if queued:
+            log.info('media_restore_requested media=%s', media_id)
+        return JSONResponse({"restore_state": "pending"}, status_code=202)
 
     async def _mutate(self, request, field):
         media_id = request.path_params["media_id"]

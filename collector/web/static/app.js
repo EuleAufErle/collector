@@ -14,6 +14,11 @@ const gallery = { items: [], cursor: null, request: null, stale: true, review: '
 const selected = new Map();
 const selectionLimit = 250;
 let batchBusy = false;
+let tileScale = 1;
+try {
+  const saved = localStorage.getItem('collector.tile-scale');
+  if (['0', '1', '2'].includes(saved)) tileScale = Number(saved);
+} catch { /* The current tab still supports preview resizing. */ }
 let page = '';
 let viewer = null;
 let listPosition = [];
@@ -109,7 +114,10 @@ function retentionLabel(file) {
 
 function updateBoards(entries) {
   for (const item of entries) {
-    if (item.board) boards.set(item.board, source(item.source_type, item.board));
+    if (item.board && item.source_type) {
+      const key = item.source_type + ':' + item.board;
+      boards.set(key, source(item.source_type, item.board));
+    }
   }
   const select = find('[data-board]');
   const previous = select.value;
@@ -123,7 +131,9 @@ function updateBoards(entries) {
 function card(file) {
   const tile = find('[data-tile]').content.firstElementChild.cloneNode(true);
   tile.dataset.open = file.id;
-  tile.setAttribute('aria-label', filename(file) + ', ' + labels[rating(file)]);
+  const state = retentionLabel(file);
+  tile.setAttribute('aria-label', [filename(file), labels[rating(file)], state].filter(Boolean).join(', '));
+  tile.dataset.marked = String(Boolean(file.deletion_requested_at));
   tile.querySelector('strong').textContent = filename(file);
   tile.querySelector('small').textContent = [
     source(file.source_type, file.board), date(file.first_saved_at), retentionLabel(file),
@@ -162,7 +172,18 @@ function card(file) {
   });
   label.append(checkbox);
   wrapper.append(tile, label);
+  if (file.deletion_requested_at) wrapper.append(el('span', 'К удалению', 'cp-retention-badge'));
   return wrapper;
+}
+
+function setTileScale(scale) {
+  tileScale = Math.max(0, Math.min(2, scale));
+  find('[data-grid]').dataset.scale = String(tileScale);
+  find('[data-tile-size="-1"]').disabled = tileScale === 0;
+  find('[data-tile-size="1"]').disabled = tileScale === 2;
+  try {
+    localStorage.setItem('collector.tile-scale', String(tileScale));
+  } catch { /* Only persistence is unavailable. */ }
 }
 
 function galleryMessage(title, text = '', retry = false) {
@@ -185,7 +206,8 @@ function drawGallery() {
   find('[data-more]').hidden = !cursor;
   if (items.length) {
     galleryMessage('');
-  } else if (gallery.review || find('[data-search]').value.trim() || find('[data-board]').value || find('[data-kind]').value) {
+  } else if (gallery.review || find('[data-search]').value.trim() || find('[data-board]').value
+             || find('[data-kind]').value || find('[data-storage]').value) {
     galleryMessage('Медиа не найдены', 'Измените фильтры или запрос.');
   } else {
     galleryMessage('Архив пока пуст', 'Загруженные файлы появятся здесь.');
@@ -265,10 +287,13 @@ async function loadGallery(append = false) {
     galleryMessage('Загружаем галерею…');
   }
   const params = new URLSearchParams({ limit: '24' });
+  const [sourceType, board] = find('[data-board]').value.split(':', 2);
   for (const [name, value] of Object.entries({
     q: find('[data-search]').value.trim(),
-    board: find('[data-board]').value,
+    board,
+    source_type: sourceType,
     kind: find('[data-kind]').value,
+    storage: find('[data-storage]').value,
     review: gallery.review,
     cursor,
   })) {
@@ -466,6 +491,21 @@ function drawViewer(view) {
   const download = find('[data-download]');
   download.hidden = !file || file.retention_state === 'deleted';
   if (file) download.href = mediaPath(view.id, 'download');
+  const restore = find('[data-restore]');
+  restore.hidden = file?.retention_state !== 'archived';
+  restore.disabled = view.restoreSending || file?.restore_state === 'pending';
+  const feedback = find('[data-restore-feedback]');
+  const restoreErrors = {
+    originals_quota: 'Освободите место в бюджете оригиналов ниже порога 95% и повторите.',
+    archive_unavailable: 'Архив уже недоступен.',
+    restore_io: 'Не удалось прочитать архив или сохранить оригинал. Проверьте журнал сборщика.',
+  };
+  const message = view.restoreMessage || (file?.retention_state === 'archived'
+    ? (file.restore_state === 'pending' ? 'В очереди на восстановление. Нужен запущенный сборщик.'
+      : restoreErrors[file.restore_error] || '')
+    : '');
+  feedback.hidden = !message;
+  setFeedback('[data-restore-feedback]', message, view.restoreFailed || file?.restore_state === 'failed');
   drawRating(view);
   drawSection(view);
 }
@@ -473,10 +513,58 @@ function drawViewer(view) {
 async function loadDetail(view, { keepDraft = false } = {}) {
   const file = await request('/api/media/' + view.id, { signal: view.controller.signal });
   if (viewer !== view) return;
-  const firstLoad = !view.file;
+  const mediaChanged = view.file?.retention_state !== file.retention_state;
   updateDetail(view, file, keepDraft);
-  if (firstLoad) drawMedia(file);
+  if (mediaChanged) drawMedia(file);
   drawViewer(view);
+}
+
+async function pollRestore(view) {
+  if (view.restorePolling) return;
+  view.restorePolling = true;
+  try {
+    while (viewer === view && view.file?.restore_state === 'pending' && view.file.retention_state === 'archived') {
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      if (viewer !== view) return;
+      await loadDetail(view, { keepDraft: true });
+      if (viewer === view && view.file?.retention_state === 'original') {
+        view.restoreMessage = 'Файл восстановлен.';
+        gallery.stale = true;
+        drawViewer(view);
+      }
+    }
+  } catch (error) {
+    if (viewer === view && error.name !== 'AbortError') {
+      view.restoreMessage = 'Не удалось обновить состояние. Откройте файл заново.';
+      view.restoreFailed = true;
+      drawViewer(view);
+    }
+  } finally {
+    view.restorePolling = false;
+  }
+}
+
+async function restoreMedia(view) {
+  if (!view?.file || view.file.retention_state !== 'archived' || view.restoreSending) return;
+  view.restoreSending = true;
+  view.restoreMessage = '';
+  view.restoreFailed = false;
+  drawViewer(view);
+  try {
+    await request('/api/media/' + view.id + '/restore', { method: 'POST', signal: view.controller.signal });
+    if (viewer !== view) return;
+    view.file.restore_state = 'pending';
+    view.file.restore_error = null;
+    pollRestore(view);
+  } catch (error) {
+    if (viewer === view && error.name !== 'AbortError') {
+      view.restoreMessage = error.status === 409 ? 'Архив уже недоступен.' : 'Не удалось запросить восстановление.';
+      view.restoreFailed = true;
+    }
+  } finally {
+    view.restoreSending = false;
+    if (viewer === view) drawViewer(view);
+  }
 }
 
 async function openViewer(id, focus) {
@@ -492,6 +580,7 @@ async function openViewer(id, focus) {
   if (focus) find('[data-back]').focus();
   try {
     await loadDetail(view);
+    if (view.file?.restore_state === 'pending') pollRestore(view);
   } catch (error) {
     if (viewer === view && error.name !== 'AbortError') {
       const title = error.status === 404 ? 'Файл не найден' : 'Не удалось загрузить файл';
@@ -603,7 +692,7 @@ function drawStatus(status) {
     ].filter(Boolean).join(' · '),
   )));
   const scopes = status.scopes || [];
-  updateBoards(scopes.filter(scope => scope.sourceType === '4chan').map(scope => ({
+  updateBoards(scopes.filter(scope => ['4chan', '2ch'].includes(scope.sourceType)).map(scope => ({
     board: scope.scopeKey, source_type: scope.sourceType,
   })));
   const scopeList = find('[data-scopes]');
@@ -734,6 +823,10 @@ document.addEventListener('click', event => {
     drawGallery();
   } else if (button.matches('[data-batch]')) {
     applyBatch(button.dataset.batch);
+  } else if (button.matches('[data-tile-size]')) {
+    setTileScale(tileScale + Number(button.dataset.tileSize));
+  } else if (button.matches('[data-restore]')) {
+    restoreMedia(viewer);
   } else if (button.matches('[data-rate]') && viewer?.file) {
     if (button.dataset.rate !== rating(viewer.file)) {
       saveChange('review', {
@@ -763,13 +856,14 @@ find('[data-search]').addEventListener('input', () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => { loadGallery(); }, 220);
 });
-for (const filter of findAll('[data-board], [data-kind]')) {
+for (const filter of findAll('[data-board], [data-kind], [data-storage]')) {
   filter.addEventListener('change', () => { clearTimeout(searchTimer); loadGallery(); });
 }
 find('[data-tag-form]').addEventListener('submit', event => {
   event.preventDefault();
   addTag();
 });
+setTileScale(tileScale);
 document.addEventListener('keydown', event => {
   if (page !== 'viewer' || event.target.closest('input, select, textarea, video') || event.ctrlKey || event.metaKey) return;
   if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {

@@ -94,6 +94,26 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(export.read(b["file"]), b"archived")
             self.assertIsNone(c["file"])
 
+    async def test_storage_filter_excludes_marked_and_restore_is_idempotent(self):
+        marked, _ = self._media(b"marked")
+        archived, _ = self._media(b"archived")
+        active, _ = self._media(b"active")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE media SET deletion_requested_at = 1 WHERE id = ?", (marked,))
+            db.execute("INSERT INTO retention_archives VALUES (1, 'demo', 'ready', 0, 1, 1)")
+            db.execute("UPDATE media SET retention_state = 'archived', archive_id = 1 WHERE id = ?", (archived,))
+            db.execute("UPDATE media_occurrences SET source_type = '2ch' WHERE media_id = ?", (active,))
+        for query, expected in (("", [active]), ("?storage=marked", [marked]), ("?storage=archived", [archived]),
+                                ("?board=po&source_type=4chan", []), ("?board=po&source_type=2ch", [active])):
+            result = (await self.client.get("/api/media" + query)).json()
+            self.assertEqual([item["id"] for item in result["items"]], expected)
+        for _ in range(2):
+            response = await self.client.post(f"/api/media/{archived}/restore")
+            self.assertEqual(response.status_code, 202)
+        item = (await self.client.get(f"/api/media/{archived}")).json()
+        self.assertEqual(item["restore_state"], "pending")
+        self.assertEqual((await self.client.post(f"/api/media/{active}/restore")).status_code, 409)
+
     async def test_reviews_and_tag_sessions_are_versioned(self):
         media, _ = self._media(b"file", source_url="javascript:alert(1)")
         detail_url = f"/api/media/{media}"

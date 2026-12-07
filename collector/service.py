@@ -45,6 +45,7 @@ class CollectorService:
         self.db.reset_interrupted()
         await self.storage.cleanup(job['stage']['temp_name'] for job in self.db.get_staged())
         await self.retention.initialize()
+        await self.retention.restore_pending()
         for source_id in self.config.sources:
             await self.retention.maintain(source_id)
         self._paused = {row['namespace']: row['until'] for row in self.db.get_namespace_pauses(now_ms())}
@@ -57,6 +58,7 @@ class CollectorService:
         while True:
             async with self._storage_lock:
                 await self.retention.recover()
+                await self.retention.restore_pending()
                 for source_id in self.config.sources:
                     required = max((size for owner, size in self._blocked_incoming.values()
                                     if owner == source_id), default=0)

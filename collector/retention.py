@@ -6,8 +6,9 @@ from pathlib import Path
 
 from blake3 import blake3
 
+from .config import DEFAULT_ORIGINALS_LIMIT_BYTES
 from .source import now_ms
-from .storage import BLAKE3_HASH, _file_io, _sync_directory
+from .storage import BLAKE3_HASH, _file_io, _matches_content, _sync_directory
 
 
 log = logging.getLogger(__name__)
@@ -69,6 +70,35 @@ def _remove_paths(paths):
             _sync_directory(path.parent)
 
 
+def _restore_original(directory, media, min_free_bytes):
+    path = original_path(directory, media)
+    digest = media['blake3']
+    expected_size = media['size']
+    if _matches_content(path, digest, expected_size):
+        return
+    if shutil.disk_usage(directory).free < expected_size + min_free_bytes:
+        raise OSError('Insufficient free disk space to restore media')
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = path.with_suffix('.restore-part')
+    if temporary.resolve() != temporary:
+        raise OSError('Invalid restore temporary path')
+    temporary.unlink(missing_ok=True)
+    try:
+        with zipfile.ZipFile(archive_path(directory, media['archive_id'])) as archive:
+            if archive.getinfo(digest).file_size != expected_size:
+                raise OSError('Unexpected archived media size')
+            with archive.open(digest) as source, temporary.open('xb') as output:
+                shutil.copyfileobj(source, output, length=1024 * 1024)
+                output.flush()
+                os.fsync(output.fileno())
+        if not _matches_content(temporary, digest, expected_size):
+            raise OSError('Restored media hash does not match')
+        os.replace(temporary, path)
+        _sync_directory(path.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def usage_rows(connection):
     return [dict(row) for row in connection.execute("""
         SELECT s.source_id, s.originals_limit, s.archive_limit, s.batch_bytes, s.paused_reason,
@@ -111,16 +141,26 @@ class Retention:
             WHERE m.archive_id = ? AND r.is_relevant = 1 LIMIT 1
         """, (archive_id,)).fetchone() is not None
 
+    def _has_restore(self, archive_id):
+        return self.connection.execute("""
+            SELECT 1 FROM media m JOIN media_restores r ON r.media_id = m.id
+            WHERE m.archive_id = ? AND r.state = 'pending' LIMIT 1
+        """, (archive_id,)).fetchone() is not None
+
     async def recover(self):
         rows = self.connection.execute("""
-            SELECT * FROM retention_archives WHERE state <> 'ready' OR cleaned = 0 ORDER BY id
+            SELECT a.*, NOT EXISTS (SELECT 1 FROM media m WHERE m.archive_id = a.id) AS empty
+            FROM retention_archives a
+            WHERE a.state <> 'ready' OR a.cleaned = 0
+                OR NOT EXISTS (SELECT 1 FROM media m WHERE m.archive_id = a.id)
+            ORDER BY a.id
         """).fetchall()
         for archive in rows:
             archive_id = archive['id']
             try:
                 if archive['state'] == 'building':
                     await self._discard(archive_id)
-                elif archive['state'] == 'purging':
+                elif archive['state'] == 'purging' or archive['empty']:
                     self._purge(archive_id)
                 else:
                     await self._clean_originals(archive_id)
@@ -198,14 +238,14 @@ class Retention:
     def _purge(self, archive_id):
         path = archive_path(self.directory, archive_id)
         with self.db._transaction():
-            if path.exists() and self._protected(archive_id):
+            if path.exists() and (self._protected(archive_id) or self._has_restore(archive_id)):
                 self.connection.execute("UPDATE retention_archives SET state = 'ready' WHERE id = ?", (archive_id,))
                 return False
             self.connection.execute("UPDATE retention_archives SET state = 'purging' WHERE id = ?", (archive_id,))
         # Keep the rating stable across the unlink. The committed purging state
         # makes this recoverable if the process exits before SQLite commits.
         with self.db._transaction():
-            if path.exists() and self._protected(archive_id):
+            if path.exists() and (self._protected(archive_id) or self._has_restore(archive_id)):
                 self.connection.execute("UPDATE retention_archives SET state = 'ready' WHERE id = ?", (archive_id,))
                 return False
             preview_paths = []
@@ -236,6 +276,50 @@ class Retention:
             if archive['cleaned'] and archive['state'] == 'ready' and self._purge(archive['id']):
                 total -= archive['size']
         return total <= limit
+
+    async def restore_pending(self):
+        requests = self.connection.execute("""
+            SELECT m.*, a.state AS archive_state
+            FROM media_restores r JOIN media m ON m.id = r.media_id
+            LEFT JOIN retention_archives a ON a.id = m.archive_id
+            WHERE r.state = 'pending' ORDER BY r.requested_at, m.id LIMIT 4
+        """).fetchall()
+        for media in requests:
+            media_id, source_id, archive_id = media['id'], media['owner_source_id'], media['archive_id']
+            policy = self.config.sources.get(source_id)
+            limit = policy.originals_limit_bytes if policy else DEFAULT_ORIGINALS_LIMIT_BYTES
+            original_bytes = self.connection.execute("""
+                SELECT coalesce(sum(size), 0) FROM media
+                WHERE owner_source_id IS ? AND retention_state = 'original'
+            """, (source_id,)).fetchone()[0]
+            error = None
+            if media['retention_state'] != 'archived' or media['archive_state'] != 'ready':
+                error = 'archive_unavailable'
+            elif (original_bytes + media['size']) * 100 >= limit * 95:
+                error = 'originals_quota'
+            else:
+                try:
+                    await _file_io(_restore_original, self.directory, media, self.config.min_free_bytes)
+                except (OSError, KeyError, RuntimeError, zipfile.BadZipFile) as exc:
+                    error = 'restore_io'
+                    log.warning('media_restore_io_error media=%s archive=%s error=%s', media_id, archive_id, exc)
+            if error:
+                self.connection.execute("UPDATE media_restores SET state = 'failed', error = ? WHERE media_id = ?",
+                                        (error, media_id))
+                log.warning('media_restore_failed media=%s archive=%s reason=%s', media_id, archive_id, error)
+                continue
+            with self.db._transaction():
+                self.connection.execute("""
+                    UPDATE media SET archive_id = NULL, retention_state = 'original',
+                        retention_changed_at = ?, deletion_requested_at = NULL WHERE id = ?
+                """, (now_ms(), media_id))
+                self.connection.execute('DELETE FROM media_restores WHERE media_id = ?', (media_id,))
+            log.info('media_restored media=%s archive=%s bytes=%s', media_id, archive_id, media['size'])
+            if not self._members(archive_id):
+                try:
+                    self._purge(archive_id)
+                except OSError as exc:
+                    log.warning('empty_archive_cleanup_deferred archive=%s error=%s', archive_id, exc)
 
     async def maintain(self, source_id, *, incoming=0):
         policy = self.config.sources[source_id]

@@ -99,7 +99,7 @@ def _visible_post_text(raw):
         parser.feed(raw)
         parser.close()
     except AssertionError as error:
-        raise SourceError("4chan: invalid post HTML") from error
+        raise SourceError("Invalid post HTML") from error
     return "".join(parser.parts)
 
 
@@ -112,18 +112,18 @@ def _content_length(response):
     return int(value) if value and re.fullmatch(r"[0-9]{1,16}", value) else None
 
 
-async def _read_json(response):
+async def _read_json(response, source):
     if response.content is None or (_content_length(response) or 0) > _MAX_JSON_BYTES:
-        raise SourceError("4chan: missing or oversized JSON response")
+        raise SourceError(f"{source}: missing or oversized JSON response")
     raw = bytearray()
     async for chunk in response.content.iter_chunked(_CHUNK_BYTES):
         if len(raw) + len(chunk) > _MAX_JSON_BYTES:
-            raise SourceError("4chan: oversized JSON response")
+            raise SourceError(f"{source}: oversized JSON response")
         raw.extend(chunk)
     try:
         return json.loads(raw)
     except (ValueError, RecursionError) as error:
-        raise SourceError("4chan: invalid JSON response") from error
+        raise SourceError(f"{source}: invalid JSON response") from error
 
 
 def _read_listing(document):
@@ -236,20 +236,21 @@ def _next_thread(threads):
     return min(candidates, key=lambda thread: (_thread_due(thread), thread["id"]), default=None)
 
 
-class FourChan:
-    """Discover current 4chan threads and open original attachment streams."""
+class Imageboard:
+    """Schedule one catalog or thread request per scan, with durable cursors."""
 
-    namespace = "4chan"
+    board_pattern = _BOARD
+    op_fields = ("sub", "com")
 
     def __init__(self, options, http, now=now_ms):
         boards = options.get("boards")
-        if not isinstance(boards, list) or not boards or not all(_matches(_BOARD, board) for board in boards):
-            raise ValueError("4chan: boards must contain one or more lowercase board names")
+        if not isinstance(boards, list) or not boards or not all(_matches(self.board_pattern, board) for board in boards):
+            raise ValueError(f"{self.namespace}: boards must contain one or more lowercase board names")
         include = options.get("thread_include", [])
         if not isinstance(include, list) or not all(
             isinstance(term, str) and term.strip() and not _SURROGATE.search(term) for term in include
         ):
-            raise ValueError("4chan: thread_include must be a list of non-empty strings")
+            raise ValueError(f"{self.namespace}: thread_include must be a list of non-empty strings")
         self.scopes = list(dict.fromkeys(boards))
         self._thread_include = sorted({term.strip().casefold() for term in include})
         self._poll_interval_ms = options.get("poll_interval_ms", 120_000)
@@ -259,7 +260,7 @@ class FourChan:
     def _includes_op(self, post):
         if not self._thread_include:
             return True
-        for key in ("sub", "com"):
+        for key in self.op_fields:
             value = _source_text(post.get(key))
             if value:
                 text = _visible_post_text(value).casefold()
@@ -269,17 +270,18 @@ class FourChan:
 
     @asynccontextmanager
     async def _response(self, url, *, headers, media=False):
+        rate_key, min_interval = self._rate_limit(media)
         async with self._http.request(
             url,
             headers=headers,
-            rate_key="4chan:media" if media else "4chan:api",
+            rate_key=rate_key,
             pause_key=self.namespace,
-            min_interval_ms=2_000 if media else 1_000,
+            min_interval_ms=min_interval,
         ) as response:
             if response.status == 200 or (not media and response.status == 304):
                 yield response
                 return
-            message = f"4chan: HTTP {response.status} for {url}"
+            message = f"{self.namespace}: HTTP {response.status} for {url}"
             if response.status == 403:
                 self._http.pause(self.namespace, 3_600_000)
                 raise SourceError(message, kind="blocked")
@@ -293,20 +295,18 @@ class FourChan:
             raise SourceError(message)
 
     async def _read_board(self, board, state, timeout_s):
-        listing = "catalog.json" if self._thread_include else "threads.json"
-        url = f"{_API}/{board}/{listing}"
+        url = self._listing_url(board)
         headers = _conditional_headers(state.get("listValidators"))
         async with asyncio.timeout(timeout_s), self._response(url, headers=headers) as response:
             if response.status == 200:
-                entries = _read_listing(await _read_json(response))
+                entries = self._listing_entries(await _read_json(response, self.namespace))
                 current_threads = {}
-                for entry in entries:
+                for number, revision, replies, entry in entries:
                     if not self._includes_op(entry):
                         continue
-                    thread_id = str(entry["no"])
+                    thread_id = str(number)
                     prior = state["threads"].get(thread_id, {})
-                    revision = f"{entry['last_modified']}:{entry['replies']}"
-                    current = {**prior, "id": entry["no"], "revision": revision, "replies": entry["replies"]}
+                    current = {**prior, "id": number, "revision": revision, "replies": replies}
                     if prior.get("revision") != revision:
                         for key in ("retryAt", "failures", "error"):
                             current.pop(key, None)
@@ -314,28 +314,29 @@ class FourChan:
                 state["threads"] = current_threads
                 state["listValidators"] = _validators(response)
             elif state.get("listValidators") is None:
-                raise SourceError("4chan: received 304 without a saved thread list")
+                raise SourceError(f"{self.namespace}: received 304 without a saved thread list")
         state["nextListAt"] = self._now() + self._poll_interval_ms
 
     async def _read_thread(self, board, thread, timeout_s):
-        url = f"{_API}/{board}/thread/{thread['id']}.json"
+        url = self._thread_url(board, thread['id'])
         headers = _conditional_headers(thread.get("validators"), thread.get("requestFull", False))
         try:
             async with asyncio.timeout(timeout_s), self._response(url, headers=headers) as response:
                 thread["checkedAt"] = self._now()
                 if response.status == 304:
                     if thread.get("requestFull"):
-                        raise SourceError("4chan: unchanged response to full thread request")
+                        raise SourceError(f"{self.namespace}: unchanged response to full thread request")
                     # The list may advance before the CDN serves the updated snapshot.
                     thread["requestFull"] = True
                     return []
-                posts = _read_posts(await _read_json(response), board, thread["id"])
+                document = await _read_json(response, self.namespace)
+                posts = self._thread_posts(document, board, thread["id"])
                 if not self._includes_op(posts[0]):
                     # Catalog and thread snapshots can update at different times.
                     thread["requestFull"] = True
-                    raise SourceError(f"4chan: opener for /{board}/{thread['id']} differs from the catalog")
-                occurrences, last_post, replies = _read_occurrences(
-                    posts, board, thread["id"], thread.get("lastPost", 0)
+                    raise SourceError(f"{self.namespace}: opener for /{board}/{thread['id']} differs from the catalog")
+                occurrences, last_post, replies = self._thread_occurrences(
+                    document, posts, board, thread["id"], thread.get("lastPost", 0)
                 )
                 snapshot_lags = _nonnegative_integer(replies) and replies < thread["replies"]
                 thread["validators"] = _validators(response)
@@ -364,7 +365,7 @@ class FourChan:
 
     async def scan(self, scope_key, cursor, *, timeout_s=None):
         if scope_key not in self.scopes:
-            raise ValueError(f"4chan: unknown scope {scope_key}")
+            raise ValueError(f"{self.namespace}: unknown scope {scope_key}")
         if cursor is not None and cursor.get("threadInclude", []) == self._thread_include:
             state = copy.deepcopy(cursor)
         else:
@@ -390,21 +391,46 @@ class FourChan:
         return ScanResult(occurrences, state, delay_ms=max(0, next_at - self._now()), warning=warning)
 
     @asynccontextmanager
-    async def open_media(self, locator):
+    async def _open_attachment(self, url, extension):
+        async with self._response(url, headers={"Accept-Encoding": "identity"}, media=True) as response:
+            media_type = (_header(response, "Content-Type") or "").split(";", 1)[0].strip().lower()
+            if response.content is None or media_type in ("text/html", "application/json"):
+                raise SourceError(f"{self.namespace}: response did not contain a media stream")
+            encoding = _header(response, "Content-Encoding")
+            size = _content_length(response) if not encoding or encoding.lower() == "identity" else None
+            if not media_type or media_type == "application/octet-stream":
+                media_type = _MEDIA_TYPES.get(extension.lower(), media_type)
+            yield MediaStream(response.content.iter_chunked(_CHUNK_BYTES), size=size or None, media_type=media_type or None)
+
+
+class FourChan(Imageboard):
+    """Discover current 4chan threads and open original attachment streams."""
+
+    namespace = "4chan"
+    _thread_posts = staticmethod(_read_posts)
+
+    def _rate_limit(self, media):
+        return ("4chan:media", 2_000) if media else ("4chan:api", 1_000)
+
+    def _listing_url(self, board):
+        listing = "catalog.json" if self._thread_include else "threads.json"
+        return f"{_API}/{board}/{listing}"
+
+    def _listing_entries(self, document):
+        for entry in _read_listing(document):
+            yield entry["no"], f"{entry['last_modified']}:{entry['replies']}", entry["replies"], entry
+
+    def _thread_url(self, board, thread_id):
+        return f"{_API}/{board}/thread/{thread_id}.json"
+
+    def _thread_occurrences(self, document, posts, board, thread_id, last_post):
+        return _read_occurrences(posts, board, thread_id, last_post)
+
+    def open_media(self, locator):
         locator = locator if isinstance(locator, dict) else {}
         board = locator.get("board")
         attachment_id = locator.get("attachmentId")
         extension = locator.get("extension")
         if not _matches(_BOARD, board) or not _positive_integer(attachment_id) or not _matches(_EXTENSION, extension):
             raise SourceError("4chan: invalid saved attachment locator", kind="unavailable")
-
-        url = f"{_MEDIA}/{board}/{attachment_id}{extension}"
-        async with self._response(url, headers={"Accept-Encoding": "identity"}, media=True) as response:
-            media_type = (_header(response, "Content-Type") or "").split(";", 1)[0].strip().lower()
-            if response.content is None or media_type in ("text/html", "application/json"):
-                raise SourceError("4chan: CDN response did not contain a media stream")
-            encoding = _header(response, "Content-Encoding")
-            size = _content_length(response) if not encoding or encoding.lower() == "identity" else None
-            if not media_type or media_type == "application/octet-stream":
-                media_type = _MEDIA_TYPES.get(extension.lower(), media_type)
-            yield MediaStream(response.content.iter_chunked(_CHUNK_BYTES), size=size or None, media_type=media_type or None)
+        return self._open_attachment(f"{_MEDIA}/{board}/{attachment_id}{extension}", extension)

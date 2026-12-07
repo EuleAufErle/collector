@@ -1,4 +1,4 @@
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 INITIAL_SCHEMA = """
   CREATE TABLE scan_scopes (
@@ -151,4 +151,14 @@ RETENTION_SCHEMA = """
     batch_bytes INTEGER NOT NULL,
     paused_reason TEXT
   ) STRICT;
+"""
+
+RESTORATION_SCHEMA = """
+  CREATE TABLE media_restores (
+    media_id INTEGER PRIMARY KEY REFERENCES media (id),
+    state TEXT NOT NULL CHECK (state IN ('pending', 'failed')),
+    requested_at INTEGER NOT NULL,
+    error TEXT
+  ) STRICT;
+  CREATE INDEX media_restores_pending ON media_restores (requested_at) WHERE state = 'pending';
 """

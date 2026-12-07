@@ -179,6 +179,37 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(path.exists())
         self.assertEqual(self.connection.execute("SELECT media_id FROM media_occurrences").fetchone()[0], media_id)
 
+    async def test_restore_keeps_other_batch_members_and_cleans_empty_archive(self):
+        retention = Retention(self.db, self.storage, self.config())
+        await retention.initialize()
+        first, first_path = self.media(b"i" * 500, marked=True)
+        second, second_path = self.media(b"j" * 500, marked=True)
+        await retention.maintain("demo")
+        archive_id = self.state(first)["archive_id"]
+        archive = self.directory / "archives" / f"{archive_id}.zip"
+        for media_id, path, body in ((first, first_path, b"i" * 500), (second, second_path, b"j" * 500)):
+            self.connection.execute("INSERT INTO media_restores VALUES (?, 'pending', 1, NULL)", (media_id,))
+            self.assertFalse(retention._purge(archive_id))
+            await retention.restore_pending()
+            restored = self.state(media_id)
+            self.assertEqual(restored["retention_state"], "original")
+            self.assertIsNone(restored["archive_id"])
+            self.assertEqual(path.read_bytes(), body)
+            self.assertEqual(archive.exists(), media_id == first)
+
+    async def test_rejects_restore_that_would_trigger_immediate_archiving(self):
+        retention = Retention(self.db, self.storage, self.config())
+        await retention.initialize()
+        archived, path = self.media(b"a" * 900, marked=True)
+        await retention.maintain("demo")
+        self.media(b"b" * 3500)
+        self.connection.execute("INSERT INTO media_restores VALUES (?, 'pending', 1, NULL)", (archived,))
+        await retention.restore_pending()
+        self.assertFalse(path.exists())
+        self.assertEqual(self.state(archived)["retention_state"], "archived")
+        self.assertEqual(tuple(self.connection.execute("SELECT state, error FROM media_restores").fetchone()),
+                         ("failed", "originals_quota"))
+
     def test_v1_migration_uses_first_source_to_link_shared_media(self):
         path = self.directory / "old.sqlite"
         with closing(sqlite3.connect(path)) as conn:
