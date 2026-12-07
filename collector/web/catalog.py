@@ -1,6 +1,7 @@
 import base64
 import binascii
 import json
+import logging
 import re
 import shutil
 import sqlite3
@@ -15,14 +16,18 @@ from starlette.routing import Route
 from ..db import CollectorDB
 from ..source import now_ms
 from .media import MediaFiles
+from .export import archived_download, export_response
 
 
 _MAX_INTEGER = 2**63 - 1
+_BATCH_LIMIT = 250
+log = logging.getLogger(__name__)
 _CURSOR = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _PAGE_COLUMNS = """
     m.id, m.media_type, m.size, m.first_saved_at, o.original_name AS name,
     o.source_type, json_extract(o.metadata_json, '$.board') AS board,
-    r.is_relevant, coalesce(r.version, 0) AS review_version
+    r.is_relevant, coalesce(r.version, 0) AS review_version, m.owner_source_id,
+    m.retention_state, m.deletion_requested_at, m.retention_changed_at
 """
 _PAGE_FROM = """
     FROM media AS m
@@ -106,7 +111,7 @@ class _InvalidBody(ValueError):
         self.status = status
 
 
-async def _mutation_body(request, field):
+async def _json_body(request):
     if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
         raise _InvalidBody("Expected a JSON request", 415)
     body = bytearray()
@@ -115,9 +120,13 @@ async def _mutation_body(request, field):
             raise _InvalidBody("Request body is too large", 413)
         body.extend(chunk)
     try:
-        data = json.loads(body)
+        return json.loads(body)
     except (ValueError, RecursionError) as error:
         raise _InvalidBody("Invalid JSON request") from error
+
+
+async def _mutation_body(request, field):
+    data = await _json_body(request)
     if not isinstance(data, dict) or data.keys() != {"version", field} or not _integer(data["version"]):
         raise _InvalidBody(f"Expected {field} and a nonnegative version")
 
@@ -140,15 +149,39 @@ async def _mutation_body(request, field):
     return data["version"], value
 
 
+def _batch_ids(data, *fields):
+    if not isinstance(data, dict) or data.keys() != {"ids", *fields}:
+        raise _InvalidBody("Invalid batch request")
+    ids = data["ids"]
+    if not isinstance(ids, list) or not 1 <= len(ids) <= _BATCH_LIMIT or not all(_integer(i, 1) for i in ids):
+        raise _InvalidBody(f"Expected between 1 and {_BATCH_LIMIT} media IDs")
+    return list(dict.fromkeys(ids))
+
+
+def _write_review(conn, media_id, version, value, now):
+    changed = (media_id, int(value), version, now)
+    conn.execute("""
+        INSERT INTO media_review (media_id, is_relevant, version, updated_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT (media_id) DO UPDATE SET is_relevant = excluded.is_relevant,
+            version = excluded.version, updated_at = excluded.updated_at
+    """, changed)
+    conn.execute("""
+        INSERT INTO media_review_history (media_id, is_relevant, version, changed_at) VALUES (?, ?, ?, ?)
+    """, changed)
+
+
 class Catalog:
-    def __init__(self, data_dir: Path):
+    def __init__(self, data_dir: Path, protect_relevant: bool = False):
         self.data_dir = Path(data_dir).resolve()
         self.db_path = self.data_dir / "collector.sqlite"
         self.files = MediaFiles(self.data_dir)
+        self.protect_relevant = protect_relevant
 
     def routes(self):
         return [
             Route("/api/media", self.list_media, methods=["GET"]),
+            Route("/api/media/batch", self.batch, methods=["POST"]),
+            Route("/api/media/export", self.export, methods=["POST"]),
             Route("/api/media/{media_id:int}", self.detail, methods=["GET"]),
             Route("/api/media/{media_id:int}/review", self.review, methods=["PUT"]),
             Route("/api/media/{media_id:int}/tags", self.tags, methods=["PUT"]),
@@ -307,15 +340,7 @@ class Catalog:
                 if current_version != version:
                     return _error("Review was changed", 409, version=current_version)
                 if row is None or bool(row["is_relevant"]) != value:
-                    changed = (media_id, int(value), version + 1, now_ms())
-                    conn.execute("""
-                        INSERT INTO media_review (media_id, is_relevant, version, updated_at) VALUES (?, ?, ?, ?)
-                        ON CONFLICT (media_id) DO UPDATE SET is_relevant = excluded.is_relevant,
-                            version = excluded.version, updated_at = excluded.updated_at
-                    """, changed)
-                    conn.execute("""
-                        INSERT INTO media_review_history (media_id, is_relevant, version, changed_at) VALUES (?, ?, ?, ?)
-                    """, changed)
+                    _write_review(conn, media_id, version + 1, value, now_ms())
             else:
                 current_version = conn.execute("SELECT coalesce(max(id), 0) FROM tag_sessions WHERE media_id = ?",
                                                (media_id,)).fetchone()[0]
@@ -327,7 +352,81 @@ class Catalog:
                                  ((session_id, tag) for tag in value))
 
             item = self._detail(conn, media_id)
+        log.info('media_annotation media=%s field=%s', media_id, field)
         return JSONResponse(item)
+
+    async def batch(self, request):
+        try:
+            data = await _json_body(request)
+            if not isinstance(data, dict):
+                raise _InvalidBody("Invalid batch request")
+            action = data.get("action")
+            if action not in ("relevant", "irrelevant", "mark", "unmark"):
+                raise _InvalidBody("Invalid batch action")
+            ids = _batch_ids(data, "action")
+        except _InvalidBody as error:
+            return _error(str(error), error.status)
+        return await run_in_threadpool(self._apply_batch, ids, action)
+
+    def _apply_batch(self, ids, action):
+        now = now_ms()
+        updated = 0
+        with self._connect(writable=True) as conn:
+            rows = conn.execute("""
+                SELECT m.id, m.retention_state, m.deletion_requested_at, r.is_relevant, coalesce(r.version, 0) AS version
+                FROM media m LEFT JOIN media_review r ON r.media_id = m.id
+                WHERE m.id IN (SELECT value FROM json_each(?))
+            """, (json.dumps(ids),)).fetchall()
+            for row in rows:
+                if action in ("mark", "unmark"):
+                    is_marked = row["deletion_requested_at"] is not None
+                    if row["retention_state"] != "original" or is_marked == (action == "mark"):
+                        continue
+                    if action == "mark" and self.protect_relevant and row["is_relevant"] == 1:
+                        continue
+                    conn.execute("UPDATE media SET deletion_requested_at = ? WHERE id = ?",
+                                 (now if action == "mark" else None, row["id"]))
+                else:
+                    value = action == "relevant"
+                    if row["is_relevant"] == value:
+                        continue
+                    _write_review(conn, row["id"], row["version"] + 1, value, now)
+                updated += 1
+        log.info('media_batch action=%s requested=%s updated=%s', action, len(ids), updated)
+        return JSONResponse({"updated": updated, "skipped": len(ids) - updated})
+
+    async def export(self, request):
+        try:
+            ids = _batch_ids(await _json_body(request))
+        except _InvalidBody as error:
+            return _error(str(error), error.status)
+        return await run_in_threadpool(self._export, ids)
+
+    def _export(self, ids):
+        records = []
+        with self._connect(snapshot=True) as conn:
+            for media_id in ids:
+                row = conn.execute("SELECT blake3, storage_key, archive_id FROM media WHERE id = ?",
+                                   (media_id,)).fetchone()
+                if row is None:
+                    continue
+                record = self._detail(conn, media_id)
+                record.update(dict(row))
+                record["occurrences"] = [dict(item) for item in conn.execute("""
+                    SELECT namespace, external_key, source_id, source_type, source_url, original_name,
+                        source_created_at, source_text, metadata_json, metadata_version, discovered_at, linked_at
+                    FROM media_occurrences WHERE media_id = ? ORDER BY id
+                """, (media_id,))]
+                for item in record["occurrences"]:
+                    item["metadata"] = json.loads(item.pop("metadata_json"))
+                records.append(record)
+        if not records:
+            return _error("Media not found", 404)
+        try:
+            return export_response(self.data_dir, records)
+        except (OSError, RuntimeError, ValueError) as error:
+            log.error('media_export_failed requested=%s error=%s', len(ids), error)
+            return _error("Unable to build export", 503)
 
     def status(self, _request):
         with closing(CollectorDB(self.db_path, readonly=True)) as db:
@@ -350,7 +449,7 @@ class Catalog:
             return None
         with self._connect() as conn:
             row = conn.execute("""
-                SELECT m.id, m.blake3, m.storage_key, m.size,
+                SELECT m.id, m.blake3, m.storage_key, m.size, m.archive_id, m.retention_state,
                     (SELECT o.original_name FROM media_occurrences AS o
                      WHERE o.media_id = m.id AND o.original_name IS NOT NULL ORDER BY o.id LIMIT 1) AS name
                 FROM media AS m WHERE m.id = ?
@@ -365,4 +464,7 @@ class Catalog:
         return self.files.content(request, self._file_record(request.path_params["media_id"]))
 
     def download(self, request):
-        return self.files.content(request, self._file_record(request.path_params["media_id"]), download=True)
+        record = self._file_record(request.path_params["media_id"])
+        if record is not None and record["retention_state"] == "archived":
+            return archived_download(request, self.data_dir, record)
+        return self.files.content(request, record, download=True)

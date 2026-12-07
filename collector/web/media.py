@@ -90,7 +90,7 @@ class MediaFiles:
         self._preview_lock = Lock()
 
     def _original(self, media):
-        if media is None:
+        if media is None or media["retention_state"] != "original":
             return None
         digest = media["blake3"]
         if not isinstance(digest, str) or not BLAKE3_HASH.fullmatch(digest):

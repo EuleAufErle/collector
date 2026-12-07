@@ -1,5 +1,7 @@
 import html
+import logging
 import sqlite3
+from time import monotonic
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -10,7 +12,7 @@ from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse
 from starlette.routing import Route
 
-from ..config import ConfigLoader
+from ..config import ConfigLoader, log_level, protect_relevant
 from ..schema import SCHEMA_VERSION
 from .auth import Auth
 from .catalog import Catalog
@@ -18,6 +20,7 @@ from .catalog import Catalog
 
 _WEB = Path(__file__).parent
 _ASSETS = {'app.css': 'text/css', 'app.js': 'text/javascript'}
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,8 @@ class WebSettings:
     data_dir: Path
     login: str
     key_hash: str
+    protect_relevant: bool = False
+    log_level: str = 'INFO'
 
 
 def read_web_settings(config_path: Path, data_override: Path | None = None) -> WebSettings:
@@ -48,7 +53,7 @@ def read_web_settings(config_path: Path, data_override: Path | None = None) -> W
         if not isinstance(data_dir, str) or not data_dir.strip():
             raise ValueError('set data_dir in the config or specify --data-dir DIRECTORY')
         data_override = config_path.resolve().parent / data_dir
-    return WebSettings(data_override.resolve(), login, key_hash)
+    return WebSettings(data_override.resolve(), login, key_hash, protect_relevant(config), log_level(config))
 
 
 def create_app(settings: WebSettings, *, initialize_sessions: bool = True):
@@ -63,7 +68,7 @@ def create_app(settings: WebSettings, *, initialize_sessions: bool = True):
     auth = Auth(settings.login, settings.key_hash, settings.data_dir / 'web-sessions.sqlite')
     if initialize_sessions:
         auth.initialize()
-    catalog = Catalog(settings.data_dir)
+    catalog = Catalog(settings.data_dir, settings.protect_relevant)
 
     async def home(request: Request):
         return HTMLResponse(shell.replace('{{csrf}}', html.escape(request.state.csrf_token, quote=True)))
@@ -75,4 +80,32 @@ def create_app(settings: WebSettings, *, initialize_sessions: bool = True):
         return FileResponse(_WEB / 'static' / name, media_type=_ASSETS[name])
 
     routes = [Route('/', home), Route('/assets/{name}', asset), *auth.routes(), *catalog.routes()]
-    return auth.middleware(Starlette(routes=routes))
+    app = auth.middleware(Starlette(routes=routes))
+
+    async def logged(scope, receive, send):
+        if scope['type'] != 'http':
+            return await app(scope, receive, send)
+        started = monotonic()
+        status = 500
+
+        async def record(message):
+            nonlocal status
+            if message['type'] == 'http.response.start':
+                status = message['status']
+            await send(message)
+
+        try:
+            await app(scope, receive, record)
+        finally:
+            path = scope.get('path', '')
+            if path.startswith('/assets/'):
+                path = '/assets/*'
+            elif not path.startswith(('/api/', '/media/')) and path not in ('/', '/login', '/logout'):
+                path = '<unknown>'
+            level = logging.WARNING if status >= 400 and status != 404 else logging.INFO
+            if status < 400 and (path == '/assets/*' or path.endswith('/preview')):
+                level = logging.DEBUG
+            log.log(level, 'http_request method=%s path=%r status=%s duration_ms=%d',
+                    scope['method'], path[:200], status, (monotonic() - started) * 1000)
+
+    return logged

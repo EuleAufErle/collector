@@ -11,6 +11,9 @@ const numbers = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
 const plurals = new Intl.PluralRules('ru-RU');
 const boards = new Map();
 const gallery = { items: [], cursor: null, request: null, stale: true, review: '' };
+const selected = new Map();
+const selectionLimit = 250;
+let batchBusy = false;
 let page = '';
 let viewer = null;
 let listPosition = [];
@@ -25,7 +28,7 @@ class RequestError extends Error {
   }
 }
 
-async function request(path, { method = 'GET', body, signal } = {}) {
+async function request(path, { method = 'GET', body, signal, binary = false } = {}) {
   const headers = { Accept: 'application/json' };
   if (method !== 'GET') headers['X-CSRF-Token'] = csrf;
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -38,7 +41,8 @@ async function request(path, { method = 'GET', body, signal } = {}) {
     throw new DOMException('Session ended', 'AbortError');
   }
   if (!response.ok) throw new RequestError(response.status);
-  if (response.status === 204 || method === 'POST') return null;
+  if (response.status === 204) return null;
+  if (binary) return response.blob();
   return response.json();
 }
 
@@ -97,6 +101,12 @@ function filename(file) {
   return file.name || 'Файл ' + file.id;
 }
 
+function retentionLabel(file) {
+  if (file.retention_state === 'archived') return 'В архиве';
+  if (file.retention_state === 'deleted') return 'Удалён · метаданные сохранены';
+  return file.deletion_requested_at ? 'К удалению' : '';
+}
+
 function updateBoards(entries) {
   for (const item of entries) {
     if (item.board) boards.set(item.board, source(item.source_type, item.board));
@@ -116,7 +126,7 @@ function card(file) {
   tile.setAttribute('aria-label', filename(file) + ', ' + labels[rating(file)]);
   tile.querySelector('strong').textContent = filename(file);
   tile.querySelector('small').textContent = [
-    source(file.source_type, file.board), date(file.first_saved_at),
+    source(file.source_type, file.board), date(file.first_saved_at), retentionLabel(file),
   ].filter(Boolean).join(' · ');
 
   const marker = tile.querySelector('.cp-dot');
@@ -130,10 +140,29 @@ function card(file) {
   tile.querySelector('[data-thumb-placeholder]').append(icon({ image: '◇', video: '▶', other: '▤' }[fileKind]));
   tile.querySelector('[data-video-badge]').hidden = fileKind !== 'video';
   const preview = tile.querySelector('img');
-  preview.hidden = fileKind === 'other';
+  preview.hidden = fileKind === 'other' || file.retention_state !== 'original';
   preview.addEventListener('error', () => { preview.hidden = true; }, { once: true });
-  if (fileKind !== 'other') preview.src = mediaPath(file.id, 'preview');
-  return tile;
+  if (!preview.hidden) preview.src = mediaPath(file.id, 'preview');
+
+  const wrapper = el('div', undefined, 'cp-tile-wrapper');
+  const label = el('label', undefined, 'cp-tile-select');
+  const checkbox = el('input');
+  checkbox.type = 'checkbox';
+  checkbox.checked = selected.has(file.id);
+  checkbox.disabled = batchBusy;
+  checkbox.setAttribute('aria-label', 'Выбрать ' + filename(file));
+  checkbox.addEventListener('change', () => {
+    if (!checkbox.checked) selected.delete(file.id);
+    else if (selected.size < selectionLimit) selected.set(file.id, file.size);
+    else {
+      checkbox.checked = false;
+      setFeedback('[data-batch-feedback]', 'За один раз можно выбрать до ' + selectionLimit + ' файлов.', true);
+    }
+    drawSelection();
+  });
+  label.append(checkbox);
+  wrapper.append(tile, label);
+  return wrapper;
 }
 
 function galleryMessage(title, text = '', retry = false) {
@@ -147,6 +176,7 @@ function drawGallery() {
   const { items, cursor } = gallery;
   const focused = document.activeElement?.dataset.open;
   find('[data-grid]').replaceChildren(...items.map(card));
+  drawSelection();
   const unreviewed = items.filter(item => rating(item) === 'new').length;
   const noun = { one: 'файл', few: 'файла', many: 'файлов' }[plurals.select(items.length)] || 'файлов';
   find('[data-count]').textContent = items.length
@@ -163,6 +193,49 @@ function drawGallery() {
   if (page === 'gallery' && (focused || galleryFocus)) {
     focusGalleryItem(galleryFocus || focused);
     galleryFocus = null;
+  }
+}
+
+function drawSelection() {
+  const total = [...selected.values()].reduce((sum, bytes) => sum + bytes, 0);
+  find('[data-batch-toolbar]').hidden = selected.size === 0;
+  find('[data-select-loaded]').disabled = batchBusy || !gallery.items.length;
+  find('[data-selection-count]').textContent = 'Выбрано ' + selected.size + ' · ' + size(total);
+  for (const control of findAll('[data-batch], [data-clear-selection], .cp-tile-select input')) {
+    control.disabled = batchBusy;
+  }
+}
+
+async function applyBatch(action) {
+  if (!selected.size || batchBusy) return;
+  if (action === 'mark' && !window.confirm(
+    'Пометить выбранные файлы к удалению? Collector может окончательно удалить их после архивации.',
+  )) return;
+  batchBusy = true;
+  drawSelection();
+  setFeedback('[data-batch-feedback]', action === 'export' ? 'Готовим ZIP…' : 'Сохраняем изменения…');
+  const ids = [...selected.keys()];
+  try {
+    if (action === 'export') {
+      const blob = await request('/api/media/export', { method: 'POST', body: { ids }, binary: true });
+      const url = URL.createObjectURL(blob);
+      const link = el('a');
+      link.href = url;
+      link.download = 'collector-export.zip';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30_000);
+      setFeedback('[data-batch-feedback]', 'ZIP готов.');
+    } else {
+      const result = await request('/api/media/batch', { method: 'POST', body: { ids, action } });
+      selected.clear();
+      await loadGallery();
+      setFeedback('[data-batch-feedback]', 'Обновлено: ' + result.updated + ' · пропущено: ' + result.skipped);
+    }
+  } catch (error) {
+    if (error.name !== 'AbortError') setFeedback('[data-batch-feedback]', 'Не удалось выполнить действие.', true);
+  } finally {
+    batchBusy = false;
+    drawSelection();
   }
 }
 
@@ -238,6 +311,12 @@ function emptyMedia(title, text = '') {
 
 function drawMedia(file) {
   const target = find('[data-media]');
+  if (file.retention_state === 'archived' || file.retention_state === 'deleted') {
+    const archived = file.retention_state === 'archived';
+    target.replaceChildren(emptyMedia(archived ? 'Файл в архиве' : 'Файл удалён',
+      archived ? 'Оригинал можно скачать из архива.' : 'Публикации и разметка доступны.'));
+    return;
+  }
   const type = kind(file);
   if (type === 'other') {
     target.replaceChildren(emptyMedia('Предпросмотр недоступен', 'Скачайте файл, чтобы открыть его.'));
@@ -382,10 +461,10 @@ function drawViewer(view) {
   const file = view.file;
   find('[data-filename]').textContent = file ? filename(file) : '';
   find('[data-filemeta]').textContent = file ? [
-    size(file.size), source(file.source_type, file.board), date(file.first_saved_at),
+    size(file.size), source(file.source_type, file.board), date(file.first_saved_at), retentionLabel(file),
   ].filter(Boolean).join(' · ') : '';
   const download = find('[data-download]');
-  download.hidden = !file;
+  download.hidden = !file || file.retention_state === 'deleted';
   if (file) download.href = mediaPath(view.id, 'download');
   drawRating(view);
   drawSection(view);
@@ -506,6 +585,23 @@ function drawStatus(status) {
     return item;
   }));
   const pauses = new Map((status.pauses || []).map(pause => [pause.namespace, pause]));
+  const quotaReasons = {
+    archive_quota_blocked: 'Архивы достигли лимита',
+    protected_or_insufficient_media: 'Недостаточно файлов для архивации',
+    archive_io_error: 'Ошибка архивации',
+  };
+  const quotas = status.retention || [];
+  const quotaList = find('[data-storage-quotas]');
+  quotaList.hidden = quotas.length === 0;
+  quotaList.replaceChildren(...quotas.map(quota => detailRow(
+    quota.source_id,
+    [
+      'Оригиналы ' + size(quota.original_bytes) + ' / ' + size(quota.originals_limit),
+      'Архивы ' + size(quota.archive_bytes) + ' / ' + size(quota.archive_limit),
+      quota.marked_bytes ? 'К удалению ' + size(quota.marked_bytes) : '',
+      quota.paused_reason ? 'Сбор приостановлен. ' + (quotaReasons[quota.paused_reason] || '') : '',
+    ].filter(Boolean).join(' · '),
+  )));
   const scopes = status.scopes || [];
   updateBoards(scopes.filter(scope => scope.sourceType === '4chan').map(scope => ({
     board: scope.scopeKey, source_type: scope.sourceType,
@@ -627,6 +723,17 @@ document.addEventListener('click', event => {
     loadGallery(true);
   } else if (button.matches('[data-retry-gallery]')) {
     loadGallery();
+  } else if (button.matches('[data-select-loaded]')) {
+    for (const file of gallery.items) {
+      if (selected.size === selectionLimit) break;
+      selected.set(file.id, file.size);
+    }
+    drawGallery();
+  } else if (button.matches('[data-clear-selection]')) {
+    selected.clear();
+    drawGallery();
+  } else if (button.matches('[data-batch]')) {
+    applyBatch(button.dataset.batch);
   } else if (button.matches('[data-rate]') && viewer?.file) {
     if (button.dataset.rate !== rating(viewer.file)) {
       saveChange('review', {

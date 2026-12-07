@@ -1,4 +1,4 @@
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 INITIAL_SCHEMA = """
   CREATE TABLE scan_scopes (
@@ -115,5 +115,40 @@ INITIAL_SCHEMA = """
     is_relevant INTEGER NOT NULL CHECK (is_relevant IN (0, 1)),
     changed_at INTEGER NOT NULL,
     PRIMARY KEY (media_id, version)
+  ) STRICT;
+"""
+
+RETENTION_SCHEMA = """
+  CREATE TABLE retention_archives (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id TEXT NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('building', 'ready', 'purging')),
+    size INTEGER NOT NULL DEFAULT 0 CHECK (size >= 0),
+    cleaned INTEGER NOT NULL DEFAULT 0 CHECK (cleaned IN (0, 1)),
+    created_at INTEGER NOT NULL
+  ) STRICT;
+
+  ALTER TABLE media ADD COLUMN owner_source_id TEXT;
+  ALTER TABLE media ADD COLUMN deletion_requested_at INTEGER;
+  ALTER TABLE media ADD COLUMN retention_state TEXT NOT NULL DEFAULT 'original'
+    CHECK (retention_state IN ('original', 'archived', 'deleted'));
+  ALTER TABLE media ADD COLUMN retention_changed_at INTEGER;
+  ALTER TABLE media ADD COLUMN archive_id INTEGER REFERENCES retention_archives (id);
+
+  UPDATE media SET owner_source_id = (
+    SELECT source_id FROM media_occurrences WHERE media_id = media.id
+    ORDER BY linked_at IS NULL, linked_at, id LIMIT 1
+  );
+
+  CREATE INDEX media_retention_source ON media (owner_source_id, retention_state, first_saved_at, id);
+  CREATE INDEX media_retention_archive ON media (archive_id) WHERE archive_id IS NOT NULL;
+  CREATE INDEX retention_archives_source ON retention_archives (source_id, created_at, id);
+
+  CREATE TABLE retention_sources (
+    source_id TEXT PRIMARY KEY,
+    originals_limit INTEGER NOT NULL,
+    archive_limit INTEGER NOT NULL,
+    batch_bytes INTEGER NOT NULL,
+    paused_reason TEXT
   ) STRICT;
 """

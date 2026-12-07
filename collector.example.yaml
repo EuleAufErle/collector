@@ -6,11 +6,16 @@ min_free_mib: 256
 max_attempts: 6
 scan_timeout: 45s
 download_timeout: 3m
+protect_relevant: false
+log_level: INFO
 
 sources:
   - id: imageboards
     type: 4chan
     poll_interval: 2m
+    originals_limit_mib: 1024
+    removal_batch_percent: 20
+    archive_limit_percent: 50
     boards: [po, wg]
     # thread_include: ["оригами", "paper craft"]
 

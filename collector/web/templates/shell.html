@@ -49,6 +49,19 @@
           <button type="button" data-filter="yes" aria-pressed="false">Актуальные</button>
           <button type="button" data-filter="no" aria-pressed="false">Неактуальные</button>
         </div>
+        <div class="cp-batch-controls" aria-label="Выбор файлов">
+          <button type="button" data-select-loaded>Выбрать показанные</button>
+          <div class="cp-batch-controls" data-batch-toolbar hidden>
+            <span data-selection-count role="status"></span>
+            <button type="button" data-batch="relevant">Актуально</button>
+            <button type="button" data-batch="irrelevant">Неактуально</button>
+            <button type="button" data-batch="mark">К удалению</button>
+            <button type="button" data-batch="unmark">Снять отметку</button>
+            <button type="button" data-batch="export">Скачать ZIP</button>
+            <button type="button" data-clear-selection>Снять выбор</button>
+          </div>
+        </div>
+        <p class="cp-feedback" data-batch-feedback role="status"></p>
         <div class="cp-grid" data-grid></div>
         <div class="cp-empty" data-gallery-message role="status">
           <span class="cp-search-icon" aria-hidden="true"></span>
@@ -131,6 +144,7 @@
         </div>
         <div class="cp-totals" data-totals></div>
         <div class="cp-source-list" data-scopes hidden></div>
+        <div class="cp-source-list" data-storage-quotas hidden></div>
         <div data-queue-errors></div>
         <p data-status-feedback role="status"></p>
       </section>

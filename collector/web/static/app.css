@@ -72,6 +72,14 @@ body {
   .cp .cp-primary:not(:disabled):hover { filter: brightness(.92); }
   .cp .cp-primary:disabled, .cp .cp-primary:disabled:hover { background: var(--soft); border-color: var(--line); color: var(--dim); opacity: 1; }
   .cp .cp-grid { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 15px; }
+  .cp .cp-batch-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .cp .cp-tile-wrapper { position: relative; min-width: 0; }
+  .cp .cp-tile-wrapper .cp-tile { width: 100%; }
+  .cp .cp-tile-select {
+    position: absolute; top: 9px; left: 9px; display: grid; place-items: center;
+    width: 30px; height: 30px; background: #fff; border: 1px solid #9da3a8; border-radius: 6px;
+  }
+  .cp .cp-tile-select input { width: 16px; height: 16px; margin: 0; }
   .cp .cp-tile { display: flex; flex-direction: column; align-items: stretch; justify-content: start; padding: 0; gap: 0; border-radius: 11px; overflow: hidden; text-align: left; min-width: 0; }
   .cp .cp-thumb { position: relative; display: block; aspect-ratio: 1.66; overflow: hidden; background: var(--soft); }
   .cp .cp-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }

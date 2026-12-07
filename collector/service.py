@@ -4,6 +4,7 @@ import random
 
 from .config import Config
 from .db import CollectorDB
+from .retention import Retention
 from .source import now_ms
 from .storage import LocalStorage
 
@@ -34,15 +35,33 @@ class CollectorService:
         self.log = logging.getLogger(__name__)
         self._paused: dict[str, int] = {}
         self._staged_retry_at: dict[int, int] = {}
+        self.retention = Retention(db, storage, config)
+        self._storage_lock = asyncio.Lock()
+        self._blocked_incoming: dict[int, tuple[str, int]] = {}
+        self._disk_low = False
 
     async def run(self) -> None:
         self.db.sync_scopes(self.config.scopes, now_ms())
         self.db.reset_interrupted()
         await self.storage.cleanup(job['stage']['temp_name'] for job in self.db.get_staged())
+        await self.retention.initialize()
+        for source_id in self.config.sources:
+            await self.retention.maintain(source_id)
         self._paused = {row['namespace']: row['until'] for row in self.db.get_namespace_pauses(now_ms())}
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(self._scan_loop())
             tasks.create_task(self._download_loop())
+            tasks.create_task(self._retention_loop())
+
+    async def _retention_loop(self) -> None:
+        while True:
+            async with self._storage_lock:
+                await self.retention.recover()
+                for source_id in self.config.sources:
+                    required = max((size for owner, size in self._blocked_incoming.values()
+                                    if owner == source_id), default=0)
+                    await self.retention.maintain(source_id, incoming=required)
+            await asyncio.sleep(max(self.tick_s, 2))
 
     def _pause(self, namespace: str, error: Exception, until: int) -> None:
         previous = self._paused.get(namespace, 0)
@@ -55,15 +74,22 @@ class CollectorService:
     async def _scan_loop(self) -> None:
         pending = None
         while True:
-            if (self.db.pending_count() >= self.config.queue_limit
-                    or await self.storage.free_bytes() <= self.config.min_free_bytes):
+            disk_low = await self.storage.free_bytes() <= self.config.min_free_bytes
+            if disk_low != self._disk_low:
+                self._disk_low = disk_low
+                self.log.log(logging.WARNING if disk_low else logging.INFO,
+                             'disk_reserve_%s reserve_bytes=%s',
+                             'reached' if disk_low else 'restored', self.config.min_free_bytes)
+            if pending is not None and pending[0]['source_id'] in self.retention.paused:
+                pending = None
+            if self.db.pending_count(self.retention.paused) >= self.config.queue_limit or disk_low:
                 await asyncio.sleep(self.tick_s)
                 continue
 
             if pending is None:
                 now = now_ms()
                 paused = [namespace for namespace, until in self._paused.items() if until > now]
-                scopes = self.db.due_scopes(now, paused, 1)
+                scopes = self.db.due_scopes(now, paused, 1, self.retention.paused)
                 if not scopes:
                     await asyncio.sleep(self.tick_s)
                     continue
@@ -88,12 +114,17 @@ class CollectorService:
                 pending = (scope, result, interval, 0)
 
             scope, result, interval, offset = pending
+            if scope['source_id'] in self.retention.paused:
+                pending = None
+                continue
             finished_at = now_ms()
             done, offset = self.db.commit_scan(
                 scope, result.occurrences, result.cursor, finished_at + interval,
-                self.config.queue_limit, finished_at, offset, result.warning,
+                self.config.queue_limit, finished_at, offset, result.warning, self.retention.paused,
             )
             if done:
+                self.log.debug('scan_complete source=%s scope=%s occurrences=%s next_in_ms=%s',
+                               scope['source_id'], scope['scope_key'], len(result.occurrences), interval)
                 pending = None
             else:
                 pending = (scope, result, interval, offset)
@@ -117,7 +148,8 @@ class CollectorService:
                 if capacity > 0 and await self.storage.free_bytes() > self.config.min_free_bytes:
                     now = now_ms()
                     source_ids = [source_id for source_id, source in self.config.sources.items()
-                                  if self._paused.get(source.adapter.namespace, 0) <= now]
+                                  if self._paused.get(source.adapter.namespace, 0) <= now
+                                  and source_id not in self.retention.paused]
                     for job in self.db.get_pending(now, source_ids, capacity):
                         workers[job['id']] = tasks.create_task(self._download(job))
                 await asyncio.sleep(self.tick_s)
@@ -147,8 +179,33 @@ class CollectorService:
         await self._finish_staged(dict(job, stage=stage))
 
     async def _finish_staged(self, job: dict) -> None:
+        async with self._storage_lock:
+            await self._publish_staged(job)
+
+    async def _publish_staged(self, job: dict) -> None:
+        stage = job['stage']
+        source_id = job['source_id']
+        existing = self.retention.existing_state(stage['hash'])
+        policy = self.config.sources.get(source_id)
+        if existing is None and policy is not None:
+            if stage['size'] > policy.originals_limit_bytes:
+                await self.storage.discard(stage['temp_name'])
+                self.db.fail(job['id'], state='unavailable', error='Attachment exceeds source originals quota',
+                             next_at=now_ms(), increment=False)
+                self.log.warning('download_exceeds_quota job=%s source=%s bytes=%s', job['id'], source_id, stage['size'])
+                return
+            if not await self.retention.maintain(source_id, incoming=stage['size']):
+                self._blocked_incoming[job['id']] = (source_id, stage['size'])
+                self._staged_retry_at[job['id']] = now_ms() + 2000
+                return
+        self._blocked_incoming.pop(job['id'], None)
         try:
-            media = await self.storage.publish(job['stage'])
+            if existing in ('archived', 'deleted'):
+                digest = stage['hash']
+                media = dict(stage, storage_key=f'blake3/{digest[:2]}/{digest}')
+                await self.storage.discard(stage['temp_name'])
+            else:
+                media = await self.storage.publish(stage)
         except Exception as error:
             if getattr(error, 'kind', None) == 'disk':
                 self._staged_retry_at[job['id']] = now_ms() + _DISK_RETRY_MS
@@ -158,7 +215,9 @@ class CollectorService:
             self._staged_retry_at.pop(job['id'], None)
             self._fail_download(job, error)
             return
-        self.db.finish(job['id'], media, now_ms())
+        media_id = self.db.finish(job['id'], media, now_ms())
+        self.log.info('media_linked job=%s source=%s media=%s bytes=%s storage=%s',
+                      job['id'], source_id, media_id, media['size'], existing or 'original')
         self._staged_retry_at.pop(job['id'], None)
 
     def _fail_download(self, job: dict, error: Exception) -> None:

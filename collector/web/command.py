@@ -1,9 +1,12 @@
 import getpass
+import logging
 import sys
 import warnings
 
 from .app import create_app, read_web_settings
 from .auth import hash_key
+from ..run_lock import run_lock
+from ..runtime import service_lock, service_log, stop_channel
 
 
 def _read_key(from_stdin: bool) -> str:
@@ -39,8 +42,8 @@ def run_web_command(args):
         return
 
     settings = read_web_settings(args.config, args.data_dir)
-    app = create_app(settings, initialize_sessions=args.web_command == 'serve')
     if args.web_command == 'check':
+        create_app(settings, initialize_sessions=False)
         print(f'Web configuration OK: {settings.data_dir}')
         return
 
@@ -48,7 +51,24 @@ def run_web_command(args):
         raise ValueError('--port must be in 1..65535')
     import uvicorn
 
-    uvicorn.run(
-        app, host='127.0.0.1', port=args.port, workers=1, proxy_headers=True,
-        forwarded_allow_ips='127.0.0.1', access_log=False, server_header=False,
-    )
+    directory = settings.data_dir
+    with (run_lock(service_lock(directory, 'web')), service_log(directory, 'web', settings.log_level),
+          stop_channel(directory, 'web') as stop_requested):
+        app = create_app(settings)
+
+        class LocalServer(uvicorn.Server):
+            async def on_tick(self, counter):
+                return stop_requested() or await super().on_tick(counter)
+
+        server = LocalServer(uvicorn.Config(
+            app, host='127.0.0.1', port=args.port, workers=1, proxy_headers=True,
+            forwarded_allow_ips='127.0.0.1', access_log=False, server_header=False, log_config=None,
+        ))
+        log = logging.getLogger(__name__)
+        log.info('web_starting host=127.0.0.1 port=%s', args.port)
+        try:
+            server.run()
+            if not server.started:
+                raise RuntimeError('web server failed to start')
+        finally:
+            log.info('web_stopped')

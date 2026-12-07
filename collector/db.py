@@ -3,7 +3,7 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-from .schema import INITIAL_SCHEMA, SCHEMA_VERSION
+from .schema import INITIAL_SCHEMA, RETENTION_SCHEMA, SCHEMA_VERSION
 
 
 JOB_COLUMNS = """
@@ -81,11 +81,12 @@ class CollectorDB:
             version = self._db.execute("PRAGMA user_version").fetchone()[0]
             if version == SCHEMA_VERSION:
                 return
-            if version != 0:
+            if version not in (0, 1):
                 raise ValueError(f"Unsupported database schema version: {version}")
-            for statement in INITIAL_SCHEMA.split(";"):
-                if statement.strip():
-                    self._db.execute(statement)
+            for script in (INITIAL_SCHEMA, RETENTION_SCHEMA) if version == 0 else (RETENTION_SCHEMA,):
+                for statement in script.split(";"):
+                    if statement.strip():
+                        self._db.execute(statement)
             self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def sync_scopes(self, scopes, now):
@@ -107,13 +108,14 @@ class CollectorDB:
     def reset_interrupted(self):
         self._db.execute("UPDATE download_jobs SET state = 'waiting' WHERE state = 'downloading'")
 
-    def due_scopes(self, now, paused_namespaces=(), limit=-1):
+    def due_scopes(self, now, paused_namespaces=(), limit=-1, paused_sources=()):
         rows = self._db.execute("""
             SELECT * FROM scan_scopes
             WHERE enabled = 1 AND next_at <= ?
                 AND namespace NOT IN (SELECT value FROM json_each(?))
+                AND source_id NOT IN (SELECT value FROM json_each(?))
             ORDER BY next_at, source_id, scope_key LIMIT ?
-        """, (now, _json(tuple(paused_namespaces)), limit))
+        """, (now, _json(tuple(paused_namespaces)), _json(tuple(paused_sources)), limit))
         scopes = []
         for row in rows:
             scope = dict(row)
@@ -122,15 +124,16 @@ class CollectorDB:
             scopes.append(scope)
         return scopes
 
-    def pending_count(self):
+    def pending_count(self, paused_sources=()):
         return self._db.execute(f"""
             SELECT count(*) FROM download_jobs AS j
             JOIN media_occurrences AS o ON o.id = j.occurrence_id
             WHERE j.state IN ('waiting', 'downloading', 'staged')
                 AND (j.state <> 'waiting' OR {SOURCE_ENABLED})
-        """).fetchone()[0]
+                AND o.source_id NOT IN (SELECT value FROM json_each(?))
+        """, (_json(tuple(paused_sources)),)).fetchone()[0]
 
-    def commit_scan(self, scope, occurrences, cursor, next_at, queue_limit, now, offset=0, warning=None):
+    def commit_scan(self, scope, occurrences, cursor, next_at, queue_limit, now, offset=0, warning=None, paused_sources=()):
         source_id, scope_key = scope["source_id"], scope["scope_key"]
         with self._transaction():
             identity = self._db.execute("""
@@ -140,7 +143,7 @@ class CollectorDB:
             if identity is None:
                 raise ValueError(f"Unknown scan scope: {source_id}/{scope_key}")
 
-            available = queue_limit - self.pending_count()
+            available = queue_limit - self.pending_count(paused_sources)
             for index in range(offset, len(occurrences)):
                 occurrence = occurrences[index]
                 prior = self._db.execute(f"""
@@ -235,16 +238,18 @@ class CollectorDB:
     def finish(self, job_id, media, now):
         with self._transaction():
             job = self._db.execute("""
-                SELECT occurrence_id FROM download_jobs
-                WHERE id = ? AND state = 'staged' AND staged_hash = ? AND staged_size = ?
+                SELECT j.occurrence_id, o.source_id FROM download_jobs AS j
+                JOIN media_occurrences AS o ON o.id = j.occurrence_id
+                WHERE j.id = ? AND j.state = 'staged' AND j.staged_hash = ? AND j.staged_size = ?
             """, (job_id, media["hash"], media["size"])).fetchone()
             if job is None:
                 raise ValueError(f"Download job {job_id} has no matching staged file")
 
             self._db.execute("""
-                INSERT INTO media (blake3, size, media_type, storage_key, first_saved_at) VALUES (?, ?, ?, ?, ?)
+                INSERT INTO media (blake3, size, media_type, storage_key, first_saved_at, owner_source_id)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT (blake3) DO NOTHING
-            """, (media["hash"], media["size"], media["media_type"], media["storage_key"], now))
+            """, (media["hash"], media["size"], media["media_type"], media["storage_key"], now, job["source_id"]))
             media_id = self._db.execute("SELECT id FROM media WHERE blake3 = ?", (media["hash"],)).fetchone()[0]
             self._db.execute("UPDATE media_occurrences SET media_id = ?, linked_at = ? WHERE id = ?",
                              (media_id, now, job["occurrence_id"]))
@@ -269,6 +274,8 @@ class CollectorDB:
         return result.rowcount > 0
 
     def status(self, now):
+        from .retention import usage_rows
+
         scopes = self._db.execute("""
             SELECT source_id AS sourceId, scope_key AS scopeKey, source_type AS sourceType,
                 namespace, next_at AS nextAt, attempts, last_success_at AS lastSuccessAt,
@@ -297,4 +304,5 @@ class CollectorDB:
             "parked": parked,
             "errors": [dict(row) for row in errors],
             "pauses": self.get_namespace_pauses(now),
+            "retention": usage_rows(self._db),
         }

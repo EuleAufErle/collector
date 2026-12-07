@@ -2,6 +2,7 @@ import io
 import json
 import sqlite3
 import unittest
+import zipfile
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -60,6 +61,38 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         page = (await self.client.get("/api/media", params=filters)).json()
         self.assertEqual([item["id"] for item in page["items"]], [first])
         self.assertEqual((await self.client.get("/api/media", params={"cursor": "broken!"})).status_code, 400)
+
+    async def test_bulk_actions_and_export_of_original_archived_and_deleted(self):
+        first, _ = self._media(b"first")
+        second, path = self._media(b"archived")
+        third, deleted = self._media(b"deleted")
+        payload = {"ids": [first, second, third], "action": "relevant"}
+        response = await self.client.post("/api/media/batch", json=payload)
+        self.assertEqual(response.json(), {"updated": 3, "skipped": 0})
+        payload["action"] = "mark"
+        self.assertEqual((await self.client.post("/api/media/batch", json=payload)).json()["updated"], 3)
+        payload["action"] = "unmark"
+        self.assertEqual((await self.client.post("/api/media/batch", json=payload)).json()["updated"], 3)
+        preview = self.root / "archives" / "1.zip"
+        preview.parent.mkdir()
+        with zipfile.ZipFile(preview, "w") as archive:
+            archive.write(path, path.name)
+        path.unlink()
+        deleted.unlink()
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("INSERT INTO retention_archives VALUES (1, 'demo', 'ready', 0, 1, 1)")
+            db.execute("UPDATE media SET retention_state = 'archived', archive_id = 1 WHERE id = ?", (second,))
+            db.execute("UPDATE media SET retention_state = 'deleted' WHERE id = ?", (third,))
+        self.assertEqual((await self.client.get(f"/media/{second}/download")).content, b"archived")
+        response = await self.client.post("/api/media/export", json={"ids": [first, second, third]})
+        self.assertEqual(response.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(response.content)) as export:
+            a, b, c = map(json.loads, export.read("manifest.jsonl").splitlines())
+            self.assertTrue(a["is_relevant"])
+            self.assertEqual(a["occurrences"][0]["metadata"]["board"], "po")
+            self.assertEqual(export.read(a["file"]), b"first")
+            self.assertEqual(export.read(b["file"]), b"archived")
+            self.assertIsNone(c["file"])
 
     async def test_reviews_and_tag_sessions_are_versioned(self):
         media, _ = self._media(b"file", source_url="javascript:alert(1)")

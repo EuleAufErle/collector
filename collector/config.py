@@ -33,6 +33,17 @@ ConfigLoader.add_implicit_resolver('tag:yaml.org,2002:bool', re.compile(r'^(?:tr
 class SourceConfig:
     adapter: SourceAdapter
     poll_interval_ms: int
+    originals_limit_bytes: int = 1024 * _MIB
+    removal_batch_percent: int = 20
+    archive_limit_percent: int = 50
+
+    @property
+    def batch_bytes(self) -> int:
+        return (self.originals_limit_bytes * self.removal_batch_percent + 99) // 100
+
+    @property
+    def archive_limit_bytes(self) -> int:
+        return self.originals_limit_bytes * self.archive_limit_percent // 100
 
 
 @dataclass(frozen=True)
@@ -47,6 +58,22 @@ class Config:
     max_attempts: int = 6
     scan_timeout_s: float = 45
     download_timeout_s: float = 180
+    protect_relevant: bool = False
+    log_level: str = 'INFO'
+
+
+def protect_relevant(settings: dict) -> bool:
+    value = settings.get('protect_relevant', False)
+    if type(value) is not bool:
+        raise ValueError('protect_relevant must be true or false')
+    return value
+
+
+def log_level(settings: dict) -> str:
+    value = settings.get('log_level', 'INFO')
+    if not isinstance(value, str) or value.upper() not in {'DEBUG', 'INFO', 'WARNING', 'ERROR'}:
+        raise ValueError('log_level must be DEBUG, INFO, WARNING or ERROR')
+    return value.upper()
 
 
 def _integer(value: object, name: str, low: int, high: int) -> int:
@@ -87,7 +114,13 @@ def read_config(path: Path, http: HttpClient) -> Config:
             raise ValueError(f'unknown adapter type for {source_id}: {source_type}')
         interval = _duration(options.get('poll_interval', '2m'), f'{source_id}.poll_interval')
         adapter = factory(dict(options, poll_interval_ms=interval), http)
-        sources[source_id] = SourceConfig(adapter, interval)
+        sources[source_id] = SourceConfig(
+            adapter, interval,
+            _integer(options.get('originals_limit_mib', 1024), f'{source_id}.originals_limit_mib',
+                     1, 1_048_576) * _MIB,
+            _integer(options.get('removal_batch_percent', 20), f'{source_id}.removal_batch_percent', 1, 100),
+            _integer(options.get('archive_limit_percent', 50), f'{source_id}.archive_limit_percent', 0, 100),
+        )
         for scope_key in adapter.scopes:
             key = (adapter.namespace, scope_key)
             scopes.setdefault(key, ScopeConfig(source_id, scope_key, source_type, adapter.namespace))
@@ -101,4 +134,6 @@ def read_config(path: Path, http: HttpClient) -> Config:
         max_attempts=_integer(data.get('max_attempts', 6), 'max_attempts', 1, 100),
         scan_timeout_s=_duration(data.get('scan_timeout', '45s'), 'scan_timeout') / 1000,
         download_timeout_s=_duration(data.get('download_timeout', '3m'), 'download_timeout') / 1000,
+        protect_relevant=protect_relevant(data),
+        log_level=log_level(data),
     )

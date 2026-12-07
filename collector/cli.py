@@ -14,6 +14,7 @@ from .config import read_config
 from .db import CollectorDB
 from .http import HttpClient
 from .run_lock import run_lock
+from .runtime import LOG_FORMAT, request_stop, service_lock, service_log, stop_channel
 from .service import CollectorService
 from .source import now_ms
 from .storage import LocalStorage
@@ -32,6 +33,9 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument('--config', type=Path, required=True)
         elif name == 'retry':
             command.add_argument('job_id', type=int)
+    commands.add_parser('stop', help='Stop the collector for a data directory').add_argument(
+        '--data-dir', type=Path, required=True,
+    )
     web = commands.add_parser('web', help='Configure or serve the private web archive')
     web_commands = web.add_subparsers(dest='web_command', required=True)
     for name in ('check', 'serve'):
@@ -42,6 +46,9 @@ def _parser() -> argparse.ArgumentParser:
             command.add_argument('--port', type=int, default=8080)
     credentials = web_commands.add_parser('hash-key', help='Print only the hash for web.auth.key_hash')
     credentials.add_argument('--stdin', action='store_true', help='Read one key from protected standard input')
+    web_commands.add_parser('stop', help='Stop the web server for a data directory').add_argument(
+        '--data-dir', type=Path, required=True,
+    )
     return parser
 
 
@@ -50,15 +57,26 @@ def _check_database(path: Path) -> None:
         raise RuntimeError(f'database does not exist at {path}. Run collector init first.')
 
 
-async def _serve(service: CollectorService) -> None:
+async def _serve(service: CollectorService, stop_requested=lambda: False) -> None:
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     previous = signal.signal(signal.SIGTERM, lambda *_: loop.call_soon_threadsafe(task.cancel))
+    worker = asyncio.create_task(service.run())
     try:
-        await service.run()
+        while not worker.done() and not stop_requested():
+            await asyncio.wait({worker}, timeout=0.25)
+        if not worker.done():
+            worker.cancel()
+        await worker
     except asyncio.CancelledError:
         pass
     finally:
+        if not worker.done():
+            worker.cancel()
+            try:
+                await worker
+            except asyncio.CancelledError:
+                pass
         signal.signal(signal.SIGTERM, previous)
 
 
@@ -74,13 +92,22 @@ async def _run(config_path: Path, override: Path | None) -> None:
         directory = directory.resolve()
         db_path = directory / 'collector.sqlite'
         _check_database(db_path)
-        with run_lock(directory / '.run-lock.sqlite'), closing(CollectorDB(db_path)) as db:
+        with (run_lock(service_lock(directory, 'collector')), service_log(directory, 'collector', config.log_level),
+              stop_channel(directory, 'collector') as stop_requested, closing(CollectorDB(db_path)) as db):
             db.migrate()
             storage = LocalStorage(directory / 'media', max_file_bytes=config.max_file_bytes,
                                    min_free_bytes=config.min_free_bytes)
             await storage.init()
             print(f'Collecting {len(config.scopes)} scope(s) into {directory}', flush=True)
-            await _serve(CollectorService(db, storage, config))
+            log = logging.getLogger(__name__)
+            log.info('collector_started scopes=%s sources=%s', len(config.scopes), len(config.sources))
+            try:
+                await _serve(CollectorService(db, storage, config), stop_requested)
+            except Exception:
+                log.exception('collector_failed')
+                raise
+            finally:
+                log.info('collector_stopped')
 
 
 async def _local_command(args: argparse.Namespace) -> None:
@@ -113,10 +140,14 @@ async def _local_command(args: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
-    logging.basicConfig(format='%(message)s', level=logging.INFO)
+    logging.basicConfig(format=LOG_FORMAT, level=logging.INFO)
     try:
         if args.command == 'run':
             asyncio.run(_run(args.config, args.data_dir))
+        elif args.command == 'stop' or (args.command == 'web' and args.web_command == 'stop'):
+            role = 'web' if args.command == 'web' else 'collector'
+            stopped = request_stop(args.data_dir.resolve(), role)
+            print(f'{role}: {"stopped" if stopped else "already stopped"}')
         elif args.command == 'web':
             try:
                 from .web.command import run_web_command
