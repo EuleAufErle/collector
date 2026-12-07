@@ -1,0 +1,680 @@
+'use strict';
+
+const find = selector => document.querySelector(selector);
+const findAll = selector => [...document.querySelectorAll(selector)];
+const csrf = find('meta[name="csrf-token"]').content;
+const labels = { new: 'Без оценки', yes: 'Актуально', no: 'Неактуально' };
+const dates = new Intl.DateTimeFormat('ru-RU', {
+  day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+});
+const numbers = new Intl.NumberFormat('ru-RU', { maximumFractionDigits: 1 });
+const plurals = new Intl.PluralRules('ru-RU');
+const boards = new Map();
+const gallery = { items: [], cursor: null, request: null, stale: true, review: '' };
+let page = '';
+let viewer = null;
+let listPosition = [];
+let galleryFocus = null;
+let statusRequest;
+let searchTimer;
+
+class RequestError extends Error {
+  constructor(status) {
+    super(String(status));
+    this.status = status;
+  }
+}
+
+async function request(path, { method = 'GET', body, signal } = {}) {
+  const headers = { Accept: 'application/json' };
+  if (method !== 'GET') headers['X-CSRF-Token'] = csrf;
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  const response = await fetch(path, {
+    method, headers, signal, cache: 'no-store',
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (response.status === 401 || (response.redirected && new URL(response.url).pathname === '/login')) {
+    window.location.replace('/login');
+    throw new DOMException('Session ended', 'AbortError');
+  }
+  if (!response.ok) throw new RequestError(response.status);
+  if (response.status === 204 || method === 'POST') return null;
+  return response.json();
+}
+
+function el(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function icon(mark) {
+  const node = el('span', mark, 'cp-glyph');
+  node.setAttribute('aria-hidden', 'true');
+  return node;
+}
+
+function rating(file) {
+  if (file.is_relevant === true || file.is_relevant === 1) return 'yes';
+  if (file.is_relevant === false || file.is_relevant === 0) return 'no';
+  return 'new';
+}
+
+function kind(file) {
+  if (file.media_type?.startsWith('image/')) return 'image';
+  if (file.media_type?.startsWith('video/')) return 'video';
+  return 'other';
+}
+
+function date(value) {
+  if (value === null || value === undefined || value === '') return '';
+  const timestamp = new Date(value);
+  return Number.isNaN(timestamp.getTime()) ? '' : dates.format(timestamp);
+}
+
+function size(bytes) {
+  if (typeof bytes !== 'number' || bytes < 0) return '';
+  const units = ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'];
+  let index = 0;
+  while (bytes >= 1024 && index < units.length - 1) {
+    bytes /= 1024;
+    index += 1;
+  }
+  return numbers.format(bytes) + ' ' + units[index];
+}
+
+function source(type, board) {
+  if (board) return [type, '/' + board + '/'].filter(Boolean).join(' · ');
+  return type || '';
+}
+
+function mediaPath(id, operation) {
+  return '/media/' + encodeURIComponent(id) + '/' + operation;
+}
+
+function filename(file) {
+  return file.name || 'Файл ' + file.id;
+}
+
+function updateBoards(entries) {
+  for (const item of entries) {
+    if (item.board) boards.set(item.board, source(item.source_type, item.board));
+  }
+  const select = find('[data-board]');
+  const previous = select.value;
+  const options = [new Option('Все источники', '')];
+  const sorted = [...boards].sort((left, right) => left[1].localeCompare(right[1], 'ru'));
+  for (const [value, label] of sorted) options.push(new Option(label, value));
+  select.replaceChildren(...options);
+  select.value = previous;
+}
+
+function card(file) {
+  const tile = find('[data-tile]').content.firstElementChild.cloneNode(true);
+  tile.dataset.open = file.id;
+  tile.setAttribute('aria-label', filename(file) + ', ' + labels[rating(file)]);
+  tile.querySelector('strong').textContent = filename(file);
+  tile.querySelector('small').textContent = [
+    source(file.source_type, file.board), date(file.first_saved_at),
+  ].filter(Boolean).join(' · ');
+
+  const marker = tile.querySelector('.cp-dot');
+  const fileRating = rating(file);
+  marker.dataset.state = fileRating;
+  if (fileRating !== 'new') {
+    marker.append(el('span', fileRating === 'yes' ? '✓' : '×', 'cp-rating-mark'));
+  }
+
+  const fileKind = kind(file);
+  tile.querySelector('[data-thumb-placeholder]').append(icon({ image: '◇', video: '▶', other: '▤' }[fileKind]));
+  tile.querySelector('[data-video-badge]').hidden = fileKind !== 'video';
+  const preview = tile.querySelector('img');
+  preview.hidden = fileKind === 'other';
+  preview.addEventListener('error', () => { preview.hidden = true; }, { once: true });
+  if (fileKind !== 'other') preview.src = mediaPath(file.id, 'preview');
+  return tile;
+}
+
+function galleryMessage(title, text = '', retry = false) {
+  find('[data-gallery-message]').hidden = !title;
+  find('[data-gallery-title]').textContent = title;
+  find('[data-gallery-text]').textContent = text;
+  find('[data-retry-gallery]').hidden = !retry;
+}
+
+function drawGallery() {
+  const { items, cursor } = gallery;
+  const focused = document.activeElement?.dataset.open;
+  find('[data-grid]').replaceChildren(...items.map(card));
+  const unreviewed = items.filter(item => rating(item) === 'new').length;
+  const noun = { one: 'файл', few: 'файла', many: 'файлов' }[plurals.select(items.length)] || 'файлов';
+  find('[data-count]').textContent = items.length
+    ? (cursor ? 'Показано ' : '') + items.length + ' ' + noun + (unreviewed ? ' · ' + unreviewed + ' без оценки' : '')
+    : '';
+  find('[data-more]').hidden = !cursor;
+  if (items.length) {
+    galleryMessage('');
+  } else if (gallery.review || find('[data-search]').value.trim() || find('[data-board]').value || find('[data-kind]').value) {
+    galleryMessage('Медиа не найдены', 'Измените фильтры или запрос.');
+  } else {
+    galleryMessage('Архив пока пуст', 'Загруженные файлы появятся здесь.');
+  }
+  if (page === 'gallery' && (focused || galleryFocus)) {
+    focusGalleryItem(galleryFocus || focused);
+    galleryFocus = null;
+  }
+}
+
+function focusGalleryItem(id) {
+  const tile = findAll('[data-open]').find(node => node.dataset.open === String(id));
+  (tile || find('[data-search]')).focus();
+}
+
+async function loadGallery(append = false) {
+  const cursor = append ? gallery.cursor : null;
+  if (append && (!cursor || gallery.request)) return;
+  gallery.request?.abort();
+  const controller = new AbortController();
+  gallery.request = controller;
+  const more = find('[data-more]');
+  more.disabled = true;
+  if (append) {
+    more.textContent = 'Загружаем…';
+  } else {
+    gallery.cursor = null;
+    gallery.items = [];
+    gallery.stale = false;
+    find('[data-grid]').replaceChildren();
+    find('[data-count]').textContent = '';
+    more.hidden = true;
+    more.textContent = 'Показать ещё';
+    galleryMessage('Загружаем галерею…');
+  }
+  const params = new URLSearchParams({ limit: '24' });
+  for (const [name, value] of Object.entries({
+    q: find('[data-search]').value.trim(),
+    board: find('[data-board]').value,
+    kind: find('[data-kind]').value,
+    review: gallery.review,
+    cursor,
+  })) {
+    if (value) params.set(name, value);
+  }
+  try {
+    const result = await request('/api/media?' + params, { signal: controller.signal });
+    if (gallery.request !== controller) return;
+    const found = new Set(gallery.items.map(item => item.id));
+    gallery.items = gallery.items.concat(result.items.filter(item => !found.has(item.id)));
+    gallery.cursor = result.next_cursor;
+    updateBoards(result.items);
+    drawGallery();
+  } catch (error) {
+    if (gallery.request === controller && error.name !== 'AbortError') {
+      if (append) more.textContent = 'Повторить загрузку';
+      else galleryMessage('Не удалось загрузить галерею', 'Попробуйте ещё раз.', true);
+    }
+  } finally {
+    if (gallery.request === controller) {
+      gallery.request = null;
+      more.disabled = false;
+      if (more.textContent === 'Загружаем…') more.textContent = 'Показать ещё';
+    }
+  }
+}
+
+function setFeedback(selector, message, failed = false) {
+  const field = find(selector);
+  field.textContent = message;
+  field.dataset.error = String(failed);
+}
+
+function emptyMedia(title, text = '') {
+  const box = el('div', undefined, 'cp-empty');
+  box.append(icon('◇'), el('h2', title));
+  if (text) box.append(el('p', text));
+  return box;
+}
+
+function drawMedia(file) {
+  const target = find('[data-media]');
+  const type = kind(file);
+  if (type === 'other') {
+    target.replaceChildren(emptyMedia('Предпросмотр недоступен', 'Скачайте файл, чтобы открыть его.'));
+    return;
+  }
+  const media = el(type === 'video' ? 'video' : 'img');
+  if (type === 'video') {
+    media.controls = true;
+    media.playsInline = true;
+    media.preload = 'none';
+    media.poster = mediaPath(file.id, 'preview');
+    media.setAttribute('aria-label', filename(file));
+  } else {
+    media.alt = filename(file);
+  }
+  media.addEventListener('error', () => {
+    if (target.contains(media)) {
+      target.replaceChildren(emptyMedia(
+        type === 'video' ? 'Видео недоступно для воспроизведения' : 'Не удалось открыть изображение',
+        'Попробуйте скачать оригинал.',
+      ));
+    }
+  }, { once: true });
+  media.src = mediaPath(file.id, 'content');
+  target.replaceChildren(media);
+}
+
+function drawRating(view) {
+  const current = view.file ? rating(view.file) : '';
+  const badge = find('[data-current-rating]');
+  badge.dataset.state = current;
+  badge.textContent = labels[current] || '';
+  badge.hidden = !current;
+  for (const button of findAll('[data-rate]')) {
+    button.disabled = !view.file || view.busy;
+    button.setAttribute('aria-pressed', String(button.dataset.rate === current));
+  }
+}
+
+function drawTags(view) {
+  const tagList = find('[data-tags]');
+  const input = find('[data-tag]');
+  input.disabled = !view.file || view.busy;
+  find('[data-add-tag]').disabled = input.disabled;
+  find('[data-save-tags]').disabled = input.disabled || !hasTagEdits(view);
+  const tags = view.draft.map(tag => {
+    const button = el('button', tag);
+    button.type = 'button';
+    button.disabled = view.busy;
+    button.dataset.removeTag = tag;
+    button.setAttribute('aria-label', 'Убрать тег ' + tag);
+    button.append(icon('×'));
+    return button;
+  });
+  if (!tags.length && view.file) tags.push(el('small', 'Тегов пока нет'));
+  tagList.replaceChildren(...tags);
+}
+
+function hasTagEdits(view) {
+  return JSON.stringify(view.draft) !== JSON.stringify(view.file?.tags || []);
+}
+
+function updateDetail(view, file, keepDraft = false) {
+  const preserve = keepDraft && hasTagEdits(view);
+  view.file = file;
+  if (!preserve) {
+    view.draft = [...(file.tags || [])];
+    view.draftVersion = file.tag_session_id || 0;
+  }
+}
+
+function detailRow(title, details, text) {
+  const row = el('div');
+  row.append(el('strong', title));
+  if (details) row.append(el('small', details));
+  if (text) row.append(el('p', text));
+  return row;
+}
+
+function safeExternalURL(value) {
+  try {
+    const url = new URL(value);
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url.href;
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function publication(post) {
+  const row = detailRow(
+    source(post.source_type, post.board) || 'Источник',
+    [
+      post.thread ? 'Тред ' + post.thread : '',
+      post.post ? 'Пост ' + post.post : '',
+      date(post.source_created_at),
+    ].filter(Boolean).join(' · '),
+    post.source_text,
+  );
+  const url = safeExternalURL(post.source_url);
+  if (url) {
+    const link = el('a', 'Открыть публикацию');
+    link.href = url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    row.append(link);
+  }
+  return row;
+}
+
+function historyRow(event) {
+  const title = event.kind === 'review' ? labels[rating(event)] : 'Теги сохранены';
+  return detailRow(title, date(event.created_at), event.tags?.join(', '));
+}
+
+function drawSection(view) {
+  for (const button of findAll('[data-section]')) {
+    button.setAttribute('aria-pressed', String(button.dataset.section === view.section));
+  }
+  for (const panel of findAll('[data-panel]')) panel.hidden = panel.dataset.panel !== view.section;
+  if (view.section === 'tags') drawTags(view);
+  if (view.section === 'posts') {
+    const rows = view.file?.occurrences?.map(publication) || [];
+    if (!rows.length) rows.push(detailRow(view.file ? 'Публикаций пока нет' : 'Загружаем публикации…'));
+    find('[data-panel="posts"]').replaceChildren(...rows);
+  }
+  if (view.section === 'history') {
+    const rows = view.file?.history?.map(historyRow) || [];
+    if (!rows.length) rows.push(detailRow(view.file ? 'Пока без изменений' : 'Загружаем историю…'));
+    find('[data-panel="history"]').replaceChildren(...rows);
+  }
+}
+
+function updateViewerPosition(view) {
+  const index = listPosition.indexOf(view.id);
+  find('[data-prev]').disabled = index <= 0;
+  find('[data-next]').disabled = index < 0 || index === listPosition.length - 1;
+  find('[data-position]').textContent = index >= 0 ? (index + 1) + ' из ' + listPosition.length : '';
+}
+
+function drawViewer(view) {
+  const file = view.file;
+  find('[data-filename]').textContent = file ? filename(file) : '';
+  find('[data-filemeta]').textContent = file ? [
+    size(file.size), source(file.source_type, file.board), date(file.first_saved_at),
+  ].filter(Boolean).join(' · ') : '';
+  const download = find('[data-download]');
+  download.hidden = !file;
+  if (file) download.href = mediaPath(view.id, 'download');
+  drawRating(view);
+  drawSection(view);
+}
+
+async function loadDetail(view, { keepDraft = false } = {}) {
+  const file = await request('/api/media/' + view.id, { signal: view.controller.signal });
+  if (viewer !== view) return;
+  const firstLoad = !view.file;
+  updateDetail(view, file, keepDraft);
+  if (firstLoad) drawMedia(file);
+  drawViewer(view);
+}
+
+async function openViewer(id, focus) {
+  viewer?.controller.abort();
+  const view = { id, controller: new AbortController(), section: 'tags', file: null, draft: [], draftVersion: 0, busy: false };
+  viewer = view;
+  updateViewerPosition(view);
+  find('[data-tag]').value = '';
+  setFeedback('[data-review-feedback]', '');
+  setFeedback('[data-tag-feedback]', '');
+  find('[data-media]').replaceChildren(emptyMedia('Загружаем файл…'));
+  drawViewer(view);
+  if (focus) find('[data-back]').focus();
+  try {
+    await loadDetail(view);
+  } catch (error) {
+    if (viewer === view && error.name !== 'AbortError') {
+      const title = error.status === 404 ? 'Файл не найден' : 'Не удалось загрузить файл';
+      find('[data-media]').replaceChildren(emptyMedia(title, 'Вернитесь в галерею.'));
+    }
+  }
+}
+
+function navigateFile(offset) {
+  if (!viewer) return;
+  const index = listPosition.indexOf(viewer.id);
+  const id = index < 0 ? undefined : listPosition[index + offset];
+  if (id !== undefined) navigate('viewer', id, { replace: true });
+}
+
+async function saveChange(operation, body) {
+  const view = viewer;
+  if (!view?.file || view.busy) return;
+  const tags = operation === 'tags';
+  const feedback = tags ? '[data-tag-feedback]' : '[data-review-feedback]';
+  view.busy = true;
+  setFeedback(feedback, '');
+  drawViewer(view);
+  try {
+    const saved = await request('/api/media/' + view.id + '/' + operation, { method: 'PUT', body });
+    gallery.stale = true;
+    if (viewer === view) {
+      updateDetail(view, saved, !tags);
+      if (tags) setFeedback(feedback, 'Теги сохранены');
+    } else if (page === 'gallery') {
+      loadGallery();
+    } else if (viewer?.id === view.id) {
+      await loadDetail(viewer, { keepDraft: true });
+    }
+  } catch (error) {
+    if (viewer !== view || error.name === 'AbortError') return;
+    if (error.status === 409) {
+      gallery.stale = true;
+      try {
+        await loadDetail(view, { keepDraft: !tags });
+        if (viewer === view) setFeedback(feedback, 'Данные изменились в другой вкладке. Загружена актуальная версия.', true);
+      } catch (refreshError) {
+        if (viewer === view && refreshError.name !== 'AbortError') {
+          setFeedback(feedback, 'Данные изменились. Откройте файл заново.', true);
+        }
+      }
+    } else {
+      setFeedback(feedback, tags ? 'Не удалось сохранить теги.' : 'Не удалось сохранить оценку.', true);
+    }
+  } finally {
+    view.busy = false;
+    if (viewer === view) drawViewer(view);
+  }
+}
+
+function addTag() {
+  if (!viewer?.file || viewer.busy) return;
+  const input = find('[data-tag]');
+  const value = input.value.trim();
+  if (!value) return;
+  if (viewer.draft.includes(value)) {
+    setFeedback('[data-tag-feedback]', 'Этот тег уже есть.', true);
+  } else if (viewer.draft.length >= 12) {
+    setFeedback('[data-tag-feedback]', 'Можно добавить до 12 тегов.', true);
+  } else {
+    viewer.draft.push(value);
+    input.value = '';
+    setFeedback('[data-tag-feedback]', '');
+    drawTags(viewer);
+  }
+  input.focus();
+}
+
+function scopeStatus(scope, pauses) {
+  if (!scope.enabled) return ['Отключён', 'new'];
+  if (pauses.has(scope.namespace)) return ['Пауза источника', 'waiting'];
+  if (scope.lastError) return ['Повтор опроса', 'waiting'];
+  return scope.lastSuccessAt ? ['Опрос по расписанию', 'yes'] : ['Ожидает опроса', 'new'];
+}
+
+function drawStatus(status) {
+  const queue = status.queue || {};
+  const totals = [
+    [queue.waiting || 0, 'В очереди'],
+    [(queue.downloading || 0) + (queue.staged || 0), 'Скачивается'],
+    [(queue.failed || 0) + (queue.unavailable || 0), 'Ошибки'],
+  ];
+  find('[data-totals]').replaceChildren(...totals.map(([value, label]) => {
+    const item = el('span');
+    item.append(el('b', value), label);
+    return item;
+  }));
+  const pauses = new Map((status.pauses || []).map(pause => [pause.namespace, pause]));
+  const scopes = status.scopes || [];
+  updateBoards(scopes.filter(scope => scope.sourceType === '4chan').map(scope => ({
+    board: scope.scopeKey, source_type: scope.sourceType,
+  })));
+  const scopeList = find('[data-scopes]');
+  scopeList.hidden = scopes.length === 0;
+  scopeList.replaceChildren(...scopes.map(scope => {
+    const row = el('div', undefined, 'cp-source-row');
+    const lastScan = date(scope.lastSuccessAt);
+    const details = [lastScan ? 'Последний опрос · ' + lastScan : '', scope.lastError].filter(Boolean);
+    const [label, state] = scopeStatus(scope, pauses);
+    const badge = el('span', label, 'cp-status');
+    badge.dataset.state = state;
+    row.append(detailRow(source(scope.sourceType || scope.sourceId, scope.scopeKey), details.join(' · ')), badge);
+    return row;
+  }));
+  find('[data-queue-errors]').replaceChildren(...(status.errors || []).map(error => {
+    const row = el('div', undefined, 'cp-queue-error');
+    const title = error.state === 'unavailable' ? 'Файл недоступен'
+      : error.state === 'failed' ? 'Ошибка скачивания' : 'Повтор скачивания';
+    const details = ['Задание ' + error.id, error.sourceId, error.error].filter(Boolean).join(' · ');
+    row.append(icon('!'), detailRow(title, details));
+    return row;
+  }));
+  setFeedback('[data-status-feedback]', scopes.length ? '' : 'Источники пока не опрашивались.');
+}
+
+async function loadStatus() {
+  if (statusRequest) return;
+  const refresh = find('[data-refresh-status]');
+  refresh.disabled = true;
+  setFeedback('[data-status-feedback]', 'Загружаем состояние…');
+  statusRequest = request('/api/status');
+  try {
+    drawStatus(await statusRequest);
+  } catch (error) {
+    if (error.name !== 'AbortError') setFeedback('[data-status-feedback]', 'Не удалось загрузить состояние.', true);
+  } finally {
+    statusRequest = null;
+    refresh.disabled = false;
+  }
+}
+
+async function logout(button) {
+  button.disabled = true;
+  try {
+    await request('/logout', { method: 'POST' });
+    window.location.replace('/login');
+  } catch (error) {
+    if (error.name !== 'AbortError') {
+      setFeedback('[data-logout-feedback]', 'Не удалось завершить сессию. Попробуйте ещё раз.', true);
+    }
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function route({ focus = false } = {}) {
+  const path = window.location.hash.slice(1);
+  const match = /^media\/([1-9][0-9]*)$/.exec(path);
+  const id = match && Number(match[1]);
+  const nextPage = Number.isSafeInteger(id) ? 'viewer' : ['sources', 'access'].includes(path) ? path : 'gallery';
+  if (nextPage === page && (nextPage !== 'viewer' || id === viewer?.id)) return;
+
+  const fromViewer = page === 'viewer';
+  for (const screen of findAll('[data-screen]')) screen.hidden = screen.dataset.screen !== nextPage;
+  for (const button of findAll('.cp-header [data-page]:not(.cp-wordmark)')) {
+    if (button.dataset.page === (nextPage === 'viewer' ? 'gallery' : nextPage)) {
+      button.setAttribute('aria-current', 'page');
+    } else {
+      button.removeAttribute('aria-current');
+    }
+  }
+  page = nextPage;
+
+  if (page === 'viewer') {
+    if (!fromViewer && !listPosition.includes(id)) listPosition = gallery.items.map(file => file.id);
+    openViewer(id, focus && !fromViewer);
+    return;
+  }
+  const lastFile = viewer?.id;
+  viewer?.controller.abort();
+  viewer = null;
+  find('[data-media]').replaceChildren();
+  if (page === 'gallery') {
+    if (gallery.stale) {
+      galleryFocus = fromViewer ? lastFile : null;
+      loadGallery();
+    } else if (fromViewer) {
+      focusGalleryItem(lastFile);
+    }
+  }
+  if (page === 'sources') loadStatus();
+}
+
+function navigate(pageName, id, { replace = false } = {}) {
+  const fragment = pageName === 'gallery' ? '' : pageName === 'viewer' ? '#media/' + id : '#' + pageName;
+  if (window.location.hash !== fragment) {
+    const url = window.location.pathname + window.location.search + fragment;
+    if (replace) window.history.replaceState(null, '', url);
+    else window.history.pushState(null, '', url);
+  }
+  route({ focus: true });
+}
+
+document.addEventListener('click', event => {
+  const button = event.target.closest('button');
+  if (!button || button.disabled) return;
+  if (button.matches('[data-open]')) {
+    listPosition = gallery.items.map(item => item.id);
+    navigate('viewer', Number(button.dataset.open));
+  } else if (button.matches('[data-page]')) {
+    navigate(button.dataset.page);
+  } else if (button.matches('[data-filter]')) {
+    gallery.review = button.dataset.filter;
+    for (const item of findAll('[data-filter]')) item.setAttribute('aria-pressed', String(item === button));
+    loadGallery();
+  } else if (button.matches('[data-more]')) {
+    loadGallery(true);
+  } else if (button.matches('[data-retry-gallery]')) {
+    loadGallery();
+  } else if (button.matches('[data-rate]') && viewer?.file) {
+    if (button.dataset.rate !== rating(viewer.file)) {
+      saveChange('review', {
+        is_relevant: button.dataset.rate === 'yes', version: viewer.file.review_version || 0,
+      });
+    }
+  } else if (button.matches('[data-section]') && viewer) {
+    viewer.section = button.dataset.section;
+    drawSection(viewer);
+  } else if (button.matches('[data-prev], [data-next]')) {
+    navigateFile(button.matches('[data-next]') ? 1 : -1);
+  } else if (button.matches('[data-remove-tag]') && viewer) {
+    viewer.draft = viewer.draft.filter(tag => tag !== button.dataset.removeTag);
+    setFeedback('[data-tag-feedback]', '');
+    drawTags(viewer);
+    find('[data-tag]').focus();
+  } else if (button.matches('[data-save-tags]') && viewer?.file) {
+    saveChange('tags', { tags: [...viewer.draft], version: viewer.draftVersion });
+  } else if (button.matches('[data-logout]')) {
+    logout(button);
+  } else if (button.matches('[data-refresh-status]')) {
+    loadStatus();
+  }
+});
+
+find('[data-search]').addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => { loadGallery(); }, 220);
+});
+for (const filter of findAll('[data-board], [data-kind]')) {
+  filter.addEventListener('change', () => { clearTimeout(searchTimer); loadGallery(); });
+}
+find('[data-tag-form]').addEventListener('submit', event => {
+  event.preventDefault();
+  addTag();
+});
+document.addEventListener('keydown', event => {
+  if (page !== 'viewer' || event.target.closest('input, select, textarea, video') || event.ctrlKey || event.metaKey) return;
+  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    event.preventDefault();
+    navigateFile(event.key === 'ArrowRight' ? 1 : -1);
+  } else if (event.key === 'Escape') {
+    event.preventDefault();
+    navigate('gallery');
+  }
+});
+window.addEventListener('popstate', () => route({ focus: true }));
+window.addEventListener('hashchange', () => route({ focus: true }));
+
+route();
+if (page !== 'sources') loadStatus();

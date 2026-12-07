@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew the public Collector IP certificate
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/opt/collector-certbot/bin/certbot renew --cert-name collector-ip --quiet --deploy-hook /usr/local/sbin/collector-reload-nginx

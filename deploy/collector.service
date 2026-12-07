@@ -1,0 +1,22 @@
+[Unit]
+Description=Media collector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=collector
+WorkingDirectory=/opt/media-collector
+StateDirectory=media-collector
+StateDirectoryMode=0700
+UMask=0077
+ExecStartPre=/opt/media-collector/.venv/bin/collector init --data-dir /var/lib/media-collector
+ExecStart=/opt/media-collector/.venv/bin/collector run --config /opt/media-collector/collector.yaml --data-dir /var/lib/media-collector
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

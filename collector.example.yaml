@@ -1,0 +1,21 @@
+data_dir: ./data
+download_concurrency: 2
+queue_limit: 1000
+max_file_mib: 64
+min_free_mib: 256
+max_attempts: 6
+scan_timeout: 45s
+download_timeout: 3m
+
+sources:
+  - id: imageboards
+    type: 4chan
+    poll_interval: 2m
+    boards: [po, wg]
+    # thread_include: ["оригами", "paper craft"]
+
+# To enable the web service, set a key hash using collector web hash-key.
+# web:
+#   auth:
+#     login: owner
+#     key_hash: '<paste the generated Argon2id hash>'

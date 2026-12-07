@@ -1,0 +1,368 @@
+import base64
+import binascii
+import json
+import re
+import shutil
+import sqlite3
+from contextlib import closing, contextmanager
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from ..db import CollectorDB
+from ..source import now_ms
+from .media import MediaFiles
+
+
+_MAX_INTEGER = 2**63 - 1
+_CURSOR = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_PAGE_COLUMNS = """
+    m.id, m.media_type, m.size, m.first_saved_at, o.original_name AS name,
+    o.source_type, json_extract(o.metadata_json, '$.board') AS board,
+    r.is_relevant, coalesce(r.version, 0) AS review_version
+"""
+_PAGE_FROM = """
+    FROM media AS m
+    LEFT JOIN media_review AS r ON r.media_id = m.id
+    LEFT JOIN media_occurrences AS o ON o.id = (
+        SELECT first.id FROM media_occurrences AS first
+        WHERE first.media_id = m.id
+          AND (:board IS NULL OR json_extract(first.metadata_json, '$.board') = :board)
+        ORDER BY first.id LIMIT 1
+    )
+"""
+
+
+def _error(message, status=400, **details):
+    return JSONResponse({"error": message, **details}, status)
+
+
+def _cursor_encode(item):
+    data = json.dumps([item["first_saved_at"], item["id"]], separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def _integer(value, minimum=0):
+    return type(value) is int and minimum <= value <= _MAX_INTEGER
+
+
+def _cursor_decode(cursor):
+    if not _CURSOR.fullmatch(cursor):
+        raise ValueError("Invalid cursor")
+    try:
+        pair = json.loads(base64.b64decode(cursor + "=" * (-len(cursor) % 4), altchars=b"-_", validate=True))
+    except (binascii.Error, ValueError, RecursionError) as error:
+        raise ValueError("Invalid cursor") from error
+    if not (isinstance(pair, list) and len(pair) == 2 and _integer(pair[0]) and _integer(pair[1], 1)):
+        raise ValueError("Invalid cursor")
+    return pair
+
+
+def _item(row):
+    item = dict(row)
+    item["name"] = item["name"] or f"media-{item['id']}"
+    item["board"] = item["board"] if isinstance(item["board"], str) else None
+    if item["is_relevant"] is not None:
+        item["is_relevant"] = bool(item["is_relevant"])
+    return item
+
+
+def _source_link(value):
+    if not value or any(ord(char) < 32 or ord(char) == 127 for char in value) or "\\" in value:
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme in {"http", "https"} and parsed.hostname and "@" not in parsed.netloc:
+            return value
+    except ValueError:
+        pass
+    return None
+
+
+def _metadata_value(value):
+    if isinstance(value, str) or _integer(value):
+        return value
+    return None
+
+
+def _occurrence(row):
+    item = dict(row)
+    metadata = json.loads(item.pop("metadata_json"))
+    if not isinstance(metadata, dict):
+        metadata = {}
+    item["source_url"] = _source_link(item["source_url"])
+    item["board"] = metadata.get("board") if isinstance(metadata.get("board"), str) else None
+    item["thread"] = _metadata_value(metadata.get("thread"))
+    item["post"] = _metadata_value(metadata.get("post"))
+    return item
+
+
+class _InvalidBody(ValueError):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+async def _mutation_body(request, field):
+    if request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json":
+        raise _InvalidBody("Expected a JSON request", 415)
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 8192:
+            raise _InvalidBody("Request body is too large", 413)
+        body.extend(chunk)
+    try:
+        data = json.loads(body)
+    except (ValueError, RecursionError) as error:
+        raise _InvalidBody("Invalid JSON request") from error
+    if not isinstance(data, dict) or data.keys() != {"version", field} or not _integer(data["version"]):
+        raise _InvalidBody(f"Expected {field} and a nonnegative version")
+
+    value = data[field]
+    if field == "is_relevant":
+        if type(value) is not bool:
+            raise _InvalidBody("is_relevant must be a boolean")
+    else:
+        if not isinstance(value, list) or len(value) > 12:
+            raise _InvalidBody("Expected up to 12 tags")
+        tags = []
+        for tag in value:
+            if not isinstance(tag, str):
+                raise _InvalidBody("Tags must be text")
+            clean = tag.strip()
+            if not 1 <= len(clean) <= 32 or not clean.isprintable():
+                raise _InvalidBody("Each tag must have 1 to 32 printable characters")
+            tags.append(clean)
+        value = list(dict.fromkeys(tags))
+    return data["version"], value
+
+
+class Catalog:
+    def __init__(self, data_dir: Path):
+        self.data_dir = Path(data_dir).resolve()
+        self.db_path = self.data_dir / "collector.sqlite"
+        self.files = MediaFiles(self.data_dir)
+
+    def routes(self):
+        return [
+            Route("/api/media", self.list_media, methods=["GET"]),
+            Route("/api/media/{media_id:int}", self.detail, methods=["GET"]),
+            Route("/api/media/{media_id:int}/review", self.review, methods=["PUT"]),
+            Route("/api/media/{media_id:int}/tags", self.tags, methods=["PUT"]),
+            Route("/api/status", self.status, methods=["GET"]),
+            Route("/media/{media_id:int}/preview", self.preview, methods=["GET", "HEAD"]),
+            Route("/media/{media_id:int}/content", self.content, methods=["GET", "HEAD"]),
+            Route("/media/{media_id:int}/download", self.download, methods=["GET", "HEAD"]),
+        ]
+
+    @contextmanager
+    def _connect(self, *, writable=False, snapshot=False):
+        mode = "rw" if writable else "ro"
+        path = f"{self.db_path.as_uri()}?mode={mode}"
+        with closing(sqlite3.connect(path, timeout=5, isolation_level=None, uri=True)) as connection:
+            connection.row_factory = sqlite3.Row
+            if writable:
+                connection.execute("PRAGMA foreign_keys = ON")
+                connection.execute("PRAGMA synchronous = FULL")
+                connection.execute("BEGIN IMMEDIATE")
+            elif snapshot:
+                connection.execute("BEGIN")
+            yield connection
+            if writable:
+                connection.commit()
+
+    def list_media(self, request):
+        params = request.query_params
+        q, board = params.get("q", "").strip(), params.get("board", "").strip()
+        kind, review = params.get("kind", ""), params.get("review", "")
+        limit_value = params.get("limit", "48")
+        if not re.fullmatch(r"[0-9]{1,3}", limit_value) or not 1 <= int(limit_value) <= 100:
+            return _error("Limit must be from 1 to 100")
+        if len(q) > 200 or len(board) > 64 or (board and not board.isprintable()):
+            return _error("Search filter is too long or invalid")
+        if kind not in {"", "image", "video", "other"} or review not in {"", "new", "yes", "no"}:
+            return _error("Invalid media kind or review filter")
+
+        limit = int(limit_value)
+        values = {"board": board or None, "limit": limit + 1}
+        clauses = []
+        if board:
+            clauses.append("o.id IS NOT NULL")
+        if review == "new":
+            clauses.append("r.media_id IS NULL")
+        elif review:
+            clauses.append("r.is_relevant = :is_relevant")
+            values["is_relevant"] = int(review == "yes")
+        if kind == "other":
+            clauses.append("lower(m.media_type) NOT LIKE 'image/%' AND lower(m.media_type) NOT LIKE 'video/%'")
+        elif kind:
+            clauses.append("lower(m.media_type) LIKE :kind")
+            values["kind"] = f"{kind}/%"
+        if q:
+            values["q"] = q.casefold()
+            clauses.append("""(
+                EXISTS (
+                    SELECT 1 FROM media_occurrences AS matching
+                    WHERE matching.media_id = m.id
+                      AND (:board IS NULL OR json_extract(matching.metadata_json, '$.board') = :board)
+                      AND (instr(casefold(matching.original_name), :q) > 0
+                           OR instr(casefold(matching.source_text), :q) > 0)
+                )
+                OR EXISTS (
+                    SELECT 1 FROM tag_session_items AS t
+                    WHERE t.session_id = (SELECT max(s.id) FROM tag_sessions AS s WHERE s.media_id = m.id)
+                      AND instr(casefold(t.tag), :q) > 0
+                )
+            )""")
+        if "cursor" in params:
+            try:
+                values["before_time"], values["before_id"] = _cursor_decode(params["cursor"])
+            except ValueError as error:
+                return _error(str(error))
+            clauses.append("(m.first_saved_at, m.id) < (:before_time, :before_id)")
+
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with self._connect() as conn:
+            if q:
+                conn.create_function("casefold", 1, lambda value: value.casefold() if value else "", deterministic=True)
+            rows = conn.execute(f"""
+                SELECT {_PAGE_COLUMNS} {_PAGE_FROM} {where}
+                ORDER BY m.first_saved_at DESC, m.id DESC LIMIT :limit
+            """, values).fetchall()
+
+        items = [_item(row) for row in rows[:limit]]
+        return JSONResponse({"items": items, "next_cursor": _cursor_encode(items[-1]) if len(rows) > limit else None})
+
+    def _detail(self, conn, media_id):
+        row = conn.execute(f"""
+            SELECT {_PAGE_COLUMNS} {_PAGE_FROM} WHERE m.id = :id
+        """, {"board": None, "id": media_id}).fetchone()
+        if row is None:
+            return None
+
+        item = _item(row)
+        occurrences = conn.execute("""
+            SELECT source_type, source_url, source_created_at, source_text, original_name, metadata_json
+            FROM media_occurrences WHERE media_id = ? ORDER BY id
+        """, (media_id,))
+        item["occurrences"] = [_occurrence(record) for record in occurrences]
+
+        sessions = {}
+        for session_id, created_at, tag in conn.execute("""
+            SELECT s.id, s.created_at, t.tag FROM tag_sessions AS s
+            LEFT JOIN tag_session_items AS t ON t.session_id = s.id
+            WHERE s.media_id = ? ORDER BY s.id, t.tag COLLATE NOCASE, t.tag
+        """, (media_id,)):
+            session = sessions.setdefault(session_id, {"kind": "tags", "created_at": created_at, "tags": []})
+            if tag is not None:
+                session["tags"].append(tag)
+        latest = next(reversed(sessions), 0)
+        item["tag_session_id"] = latest
+        item["tags"] = sessions[latest]["tags"] if latest else []
+
+        history = list(reversed(sessions.values()))
+        for changed_at, is_relevant in conn.execute("""
+            SELECT changed_at, is_relevant FROM media_review_history WHERE media_id = ? ORDER BY version DESC
+        """, (media_id,)):
+            history.append({"kind": "review", "created_at": changed_at, "is_relevant": bool(is_relevant)})
+        history.sort(key=lambda entry: entry["created_at"], reverse=True)
+        item["history"] = history
+        return item
+
+    def detail(self, request):
+        media_id = request.path_params["media_id"]
+        if not _integer(media_id, 1):
+            return _error("Media not found", 404)
+        with self._connect(snapshot=True) as conn:
+            item = self._detail(conn, media_id)
+        return JSONResponse(item) if item is not None else _error("Media not found", 404)
+
+    async def review(self, request):
+        return await self._mutate(request, "is_relevant")
+
+    async def tags(self, request):
+        return await self._mutate(request, "tags")
+
+    async def _mutate(self, request, field):
+        media_id = request.path_params["media_id"]
+        if not _integer(media_id, 1):
+            return _error("Media not found", 404)
+        try:
+            version, value = await _mutation_body(request, field)
+        except _InvalidBody as error:
+            return _error(str(error), error.status)
+        return await run_in_threadpool(self._save_annotation, media_id, field, version, value)
+
+    def _save_annotation(self, media_id, field, version, value):
+        with self._connect(writable=True) as conn:
+            if conn.execute("SELECT id FROM media WHERE id = ?", (media_id,)).fetchone() is None:
+                return _error("Media not found", 404)
+
+            if field == "is_relevant":
+                row = conn.execute("SELECT version, is_relevant FROM media_review WHERE media_id = ?", (media_id,)).fetchone()
+                current_version = row["version"] if row is not None else 0
+                if current_version != version:
+                    return _error("Review was changed", 409, version=current_version)
+                if row is None or bool(row["is_relevant"]) != value:
+                    changed = (media_id, int(value), version + 1, now_ms())
+                    conn.execute("""
+                        INSERT INTO media_review (media_id, is_relevant, version, updated_at) VALUES (?, ?, ?, ?)
+                        ON CONFLICT (media_id) DO UPDATE SET is_relevant = excluded.is_relevant,
+                            version = excluded.version, updated_at = excluded.updated_at
+                    """, changed)
+                    conn.execute("""
+                        INSERT INTO media_review_history (media_id, is_relevant, version, changed_at) VALUES (?, ?, ?, ?)
+                    """, changed)
+            else:
+                current_version = conn.execute("SELECT coalesce(max(id), 0) FROM tag_sessions WHERE media_id = ?",
+                                               (media_id,)).fetchone()[0]
+                if current_version != version:
+                    return _error("Tags were changed", 409, version=current_version)
+                session_id = conn.execute("INSERT INTO tag_sessions (media_id, created_at) VALUES (?, ?)",
+                                          (media_id, now_ms())).lastrowid
+                conn.executemany("INSERT INTO tag_session_items (session_id, tag) VALUES (?, ?)",
+                                 ((session_id, tag) for tag in value))
+
+            item = self._detail(conn, media_id)
+        return JSONResponse(item)
+
+    def status(self, _request):
+        with closing(CollectorDB(self.db_path, readonly=True)) as db:
+            status = db.status(now_ms())
+        try:
+            status["freeBytes"] = shutil.disk_usage(self.files.media_dir).free
+        except OSError:
+            status["freeBytes"] = None
+        for scope in status["scopes"]:
+            if scope["lastError"]:
+                scope["lastError"] = "Source scan issue"
+        for error in status["errors"]:
+            error["error"] = "Media download issue"
+        for pause in status["pauses"]:
+            pause["error"] = "Source temporarily paused"
+        return JSONResponse(status)
+
+    def _file_record(self, media_id):
+        if not _integer(media_id, 1):
+            return None
+        with self._connect() as conn:
+            row = conn.execute("""
+                SELECT m.id, m.blake3, m.storage_key, m.size,
+                    (SELECT o.original_name FROM media_occurrences AS o
+                     WHERE o.media_id = m.id AND o.original_name IS NOT NULL ORDER BY o.id LIMIT 1) AS name
+                FROM media AS m WHERE m.id = ?
+            """, (media_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    async def preview(self, request):
+        media = await run_in_threadpool(self._file_record, request.path_params["media_id"])
+        return await self.files.preview(request, media)
+
+    def content(self, request):
+        return self.files.content(request, self._file_record(request.path_params["media_id"]))
+
+    def download(self, request):
+        return self.files.content(request, self._file_record(request.path_params["media_id"]), download=True)

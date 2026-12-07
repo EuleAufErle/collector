@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Вход в Collector</title>
+  <link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+  <div class="cp">
+    <header class="cp-header">
+      <span class="cp-wordmark">
+        <span class="cp-logo" aria-hidden="true"><span class="cp-layers"></span></span>Collector
+      </span>
+    </header>
+    <main class="cp-workspace cp-login">
+      <section class="cp-login-box" aria-labelledby="login-title">
+        <span class="cp-logo cp-key" aria-hidden="true"><span class="cp-glyph">⚿</span></span>
+        <h1 id="login-title">Вход в Collector</h1>
+        <p>Доступ к архиву владельца</p>
+        <form class="cp-login-fields" method="post" action="/login">
+          <input name="csrf" type="hidden" value="{{csrf}}">
+          <label for="login">Логин</label>
+          <input id="login" name="login" type="text" autocomplete="username" maxlength="128" spellcheck="false" required autofocus>
+          <label for="key">Ключ доступа</label>
+          <input id="key" name="key" type="password" autocomplete="current-password" required>
+          <p class="cp-login-error" role="alert">{{error}}</p>
+          <button class="cp-primary" type="submit">Войти</button>
+        </form>
+      </section>
+    </main>
+    <footer class="cp-footer"><span>Collector</span></footer>
+  </div>
+</body>
+</html>

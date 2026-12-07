@@ -1,0 +1,143 @@
+import io
+import json
+import sqlite3
+import unittest
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+try:
+    import httpx
+    from PIL import Image
+    from starlette.applications import Starlette
+except ImportError as error:
+    raise unittest.SkipTest("Install the web and test extras") from error
+
+from blake3 import blake3
+
+from collector.db import CollectorDB
+from collector.web.catalog import Catalog
+
+
+class CatalogTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.database = self.root / "collector.sqlite"
+        with closing(CollectorDB(self.database)) as db:
+            db.migrate()
+        app = Starlette(routes=Catalog(self.root).routes())
+        self.client = await self.enterAsyncContext(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="https://collector.test",
+        ))
+
+    def _media(self, body, media_type="image/png", filename="Фото.png", board="po", source_url=None):
+        digest = blake3(body).hexdigest()
+        key = f"blake3/{digest[:2]}/{digest}"
+        path = self.root / "media" / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            media_id = db.execute("""
+                INSERT INTO media (blake3, storage_key, size, media_type, first_saved_at)
+                VALUES (?, ?, ?, ?, 123)
+            """, (digest, key, len(body), media_type)).lastrowid
+            db.execute("""
+                INSERT INTO media_occurrences (namespace, external_key, source_type, source_id, locator_json,
+                    source_url, original_name, source_text, metadata_json, metadata_version, discovered_at, media_id)
+                VALUES ('4chan', ?, '4chan', 'demo', '{}', ?, ?, 'Снимок', ?, 1, 123, ?)
+            """, (digest, source_url, filename, json.dumps({"board": board, "thread": 42, "post": 43}), media_id))
+        return media_id, path
+
+    async def test_keyset_and_filters(self):
+        first, _ = self._media(b"first")
+        second, _ = self._media(b"second", "video/webm", "test.webm", "wg")
+        page = (await self.client.get("/api/media", params={"limit": 1})).json()
+        self.assertEqual([item["id"] for item in page["items"]], [second])
+        page = (await self.client.get("/api/media", params={"limit": 1, "cursor": page["next_cursor"]})).json()
+        self.assertEqual([item["id"] for item in page["items"]], [first])
+        self.assertIsNone(page["next_cursor"])
+        filters = {"board": "po", "kind": "image", "review": "new", "q": "сНимОК"}
+        page = (await self.client.get("/api/media", params=filters)).json()
+        self.assertEqual([item["id"] for item in page["items"]], [first])
+        self.assertEqual((await self.client.get("/api/media", params={"cursor": "broken!"})).status_code, 400)
+
+    async def test_reviews_and_tag_sessions_are_versioned(self):
+        media, _ = self._media(b"file", source_url="javascript:alert(1)")
+        detail_url = f"/api/media/{media}"
+        detail = (await self.client.get(detail_url)).json()
+        self.assertIsNone(detail["is_relevant"])
+        self.assertIsNone(detail["occurrences"][0]["source_url"])
+        changed = await self.client.put(f"{detail_url}/review", json={"is_relevant": False, "version": 0})
+        self.assertEqual(changed.status_code, 200)
+        self.assertIs(changed.json()["is_relevant"], False)
+        self.assertEqual(changed.json()["review_version"], 1)
+        stale = await self.client.put(f"{detail_url}/review", json={"is_relevant": True, "version": 0})
+        self.assertEqual(stale.status_code, 409)
+
+        first = (await self.client.put(f"{detail_url}/tags", json={"tags": ["синяя", "синяя"], "version": 0})).json()
+        self.assertEqual(first["tags"], ["синяя"])
+        self.assertEqual((await self.client.get("/api/media", params={"q": "СИНЯЯ"})).json()["items"][0]["id"], media)
+        stale = await self.client.put(f"{detail_url}/tags", json={"tags": ["другая"], "version": 0})
+        self.assertEqual(stale.status_code, 409)
+        cleared = (await self.client.put(f"{detail_url}/tags", json={"tags": [], "version": first["tag_session_id"]})).json()
+        self.assertEqual(cleared["tags"], [])
+        self.assertIn(["синяя"], [event.get("tags") for event in cleared["history"]])
+        self.assertEqual(len(cleared["history"]), 3)
+        self.assertEqual((await self.client.get("/api/media", params={"q": "синяя"})).json()["items"], [])
+
+    async def test_preview_range_and_unsafe_original(self):
+        with Image.new("RGB", (420, 200), "blue") as original, io.BytesIO() as file:
+            original.save(file, "PNG")
+            body = file.getvalue()
+        image, path = self._media(body)
+        endpoint = f"/media/{image}"
+        preview = await self.client.get(f"{endpoint}/preview")
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(preview.headers["content-type"], "image/webp")
+        with Image.open(io.BytesIO(preview.content)) as thumbnail:
+            self.assertEqual(thumbnail.size, (384, 183))
+        self.assertEqual((await self.client.head(f"{endpoint}/preview")).content, b"")
+        self.assertTrue(any((self.root / "web-previews").glob("v1/*/*.webp")))
+        self.assertEqual(path.read_bytes(), body)
+
+        content = await self.client.get(f"{endpoint}/content", headers={"Range": "bytes=0-7"})
+        self.assertEqual((content.status_code, content.content), (206, body[:8]))
+        self.assertEqual(content.headers["x-content-type-options"], "nosniff")
+        invalid = await self.client.get(f"{endpoint}/content", headers={"Range": "bytes=0-1,3-4"})
+        self.assertEqual(invalid.status_code, 416)
+
+        fake, _ = self._media(b"<script>alert(1)</script>", filename="../../test.html")
+        self.assertEqual((await self.client.get(f"/media/{fake}/content")).status_code, 415)
+        self.assertEqual((await self.client.get(f"/media/{fake}/preview")).status_code, 404)
+        download = await self.client.get(f"/media/{fake}/download")
+        self.assertEqual(download.headers["content-type"], "application/octet-stream")
+        self.assertIn('attachment; filename="test.html.bin"', download.headers["content-disposition"])
+
+    async def test_tampered_storage_key_is_rejected(self):
+        media, _ = self._media(b"test")
+        (self.root / "secret.txt").write_text("test", encoding="utf-8")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("UPDATE media SET storage_key = '../secret.txt' WHERE id = ?", (media,))
+        self.assertEqual((await self.client.get(f"/media/{media}/download")).status_code, 404)
+
+    async def test_status_hides_raw_errors(self):
+        self._media(b"status")
+        raw_error = "private storage URL with a credential"
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("""
+                INSERT INTO scan_scopes (source_id, scope_key, source_type, namespace, enabled, next_at, last_error)
+                VALUES ('demo', 'po', '4chan', '4chan', 1, 1, ?)
+            """, (raw_error,))
+            db.execute("INSERT INTO namespace_pauses VALUES ('4chan', 9999999999999, ?)", (raw_error,))
+            db.execute("INSERT INTO download_jobs (occurrence_id, state, next_at, queued_at, last_error) "
+                       "VALUES (1, 'failed', 1, 1, ?)", (raw_error,))
+        status = await self.client.get("/api/status")
+        self.assertEqual(status.status_code, 200)
+        self.assertEqual(status.json()["queue"]["failed"], 1)
+        self.assertIsInstance(status.json()["freeBytes"], int)
+        self.assertNotIn(raw_error, status.text)
+        self.assertNotIn(str(self.root), status.text)
+
+
+if __name__ == "__main__":
+    unittest.main()

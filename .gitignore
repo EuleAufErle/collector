@@ -1,0 +1,11 @@
+.migration-backup/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+data/
+collector.yaml
+*.sqlite
+*.sqlite-journal

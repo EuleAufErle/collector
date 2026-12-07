@@ -1,0 +1,300 @@
+import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+
+from .schema import INITIAL_SCHEMA, SCHEMA_VERSION
+
+
+JOB_COLUMNS = """
+    j.id, j.queued_at, j.attempts, j.staged_hash, j.staged_size, j.staged_media_type,
+    j.staged_temp_name, o.source_id, o.source_type, o.namespace, o.locator_json,
+    o.expected_size AS size, o.expected_media_type AS media_type
+"""
+
+SOURCE_ENABLED = """EXISTS (
+    SELECT 1 FROM scan_scopes AS s WHERE s.source_id = o.source_id AND s.enabled = 1
+)"""
+
+SAVE_OCCURRENCE = """
+    INSERT INTO media_occurrences (
+        namespace, external_key, source_type, source_id, locator_json, source_created_at,
+        source_url, original_name, source_text, metadata_json, metadata_version,
+        expected_size, expected_media_type, discovered_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (namespace, external_key) DO UPDATE SET
+        source_id = excluded.source_id,
+        locator_json = excluded.locator_json,
+        source_created_at = excluded.source_created_at,
+        source_url = excluded.source_url,
+        original_name = excluded.original_name,
+        source_text = excluded.source_text,
+        metadata_json = excluded.metadata_json,
+        metadata_version = excluded.metadata_version,
+        expected_size = excluded.expected_size,
+        expected_media_type = excluded.expected_media_type
+    RETURNING id
+"""
+
+
+def _json(value):
+    return json.dumps(value, separators=(",", ":"), allow_nan=False)
+
+
+def _job_from_row(row):
+    job = dict(row)
+    job["locator"] = json.loads(job.pop("locator_json"))
+    stage = {
+        "hash": job.pop("staged_hash"),
+        "size": job.pop("staged_size"),
+        "media_type": job.pop("staged_media_type"),
+        "temp_name": job.pop("staged_temp_name"),
+    }
+    job["stage"] = stage if stage["hash"] is not None else None
+    return job
+
+
+class CollectorDB:
+    def __init__(self, path, readonly=False):
+        location = Path(path).resolve().as_uri() + "?mode=ro" if readonly else path
+        self._db = sqlite3.connect(location, timeout=5, isolation_level=None, uri=readonly)
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA foreign_keys = ON")
+        if not readonly:
+            self._db.execute("PRAGMA synchronous = FULL")
+
+    def close(self):
+        self._db.close()
+
+    @contextmanager
+    def _transaction(self):
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self._db.commit()
+        except BaseException:
+            self._db.rollback()
+            raise
+
+    def migrate(self):
+        with self._transaction():
+            version = self._db.execute("PRAGMA user_version").fetchone()[0]
+            if version == SCHEMA_VERSION:
+                return
+            if version != 0:
+                raise ValueError(f"Unsupported database schema version: {version}")
+            for statement in INITIAL_SCHEMA.split(";"):
+                if statement.strip():
+                    self._db.execute(statement)
+            self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def sync_scopes(self, scopes, now):
+        with self._transaction():
+            self._db.execute("UPDATE scan_scopes SET enabled = 0 WHERE enabled = 1")
+            for scope in scopes:
+                prior = self._db.execute(
+                    "SELECT source_type, namespace FROM scan_scopes WHERE source_id = ? LIMIT 1",
+                    (scope.source_id,),
+                ).fetchone()
+                if prior and (prior["source_type"], prior["namespace"]) != (scope.source_type, scope.namespace):
+                    raise ValueError(f"Source {scope.source_id} changed type or namespace. Configure it with a new id.")
+                self._db.execute("""
+                    INSERT INTO scan_scopes (source_id, scope_key, source_type, namespace, enabled, next_at)
+                    VALUES (?, ?, ?, ?, 1, ?)
+                    ON CONFLICT (source_id, scope_key) DO UPDATE SET enabled = 1
+                """, (scope.source_id, scope.scope_key, scope.source_type, scope.namespace, now))
+
+    def reset_interrupted(self):
+        self._db.execute("UPDATE download_jobs SET state = 'waiting' WHERE state = 'downloading'")
+
+    def due_scopes(self, now, paused_namespaces=(), limit=-1):
+        rows = self._db.execute("""
+            SELECT * FROM scan_scopes
+            WHERE enabled = 1 AND next_at <= ?
+                AND namespace NOT IN (SELECT value FROM json_each(?))
+            ORDER BY next_at, source_id, scope_key LIMIT ?
+        """, (now, _json(tuple(paused_namespaces)), limit))
+        scopes = []
+        for row in rows:
+            scope = dict(row)
+            cursor_json = scope.pop("cursor_json")
+            scope["cursor"] = json.loads(cursor_json) if cursor_json is not None else None
+            scopes.append(scope)
+        return scopes
+
+    def pending_count(self):
+        return self._db.execute(f"""
+            SELECT count(*) FROM download_jobs AS j
+            JOIN media_occurrences AS o ON o.id = j.occurrence_id
+            WHERE j.state IN ('waiting', 'downloading', 'staged')
+                AND (j.state <> 'waiting' OR {SOURCE_ENABLED})
+        """).fetchone()[0]
+
+    def commit_scan(self, scope, occurrences, cursor, next_at, queue_limit, now, offset=0, warning=None):
+        source_id, scope_key = scope["source_id"], scope["scope_key"]
+        with self._transaction():
+            identity = self._db.execute("""
+                SELECT source_type, namespace FROM scan_scopes
+                WHERE source_id = ? AND scope_key = ? AND enabled = 1
+            """, (source_id, scope_key)).fetchone()
+            if identity is None:
+                raise ValueError(f"Unknown scan scope: {source_id}/{scope_key}")
+
+            available = queue_limit - self.pending_count()
+            for index in range(offset, len(occurrences)):
+                occurrence = occurrences[index]
+                prior = self._db.execute(f"""
+                    SELECT o.source_id, j.state, {SOURCE_ENABLED} AS active
+                    FROM media_occurrences AS o JOIN download_jobs AS j ON j.occurrence_id = o.id
+                    WHERE o.namespace = ? AND o.external_key = ?
+                """, (identity["namespace"], occurrence.external_key)).fetchone()
+                rebind = prior and not prior["active"] and prior["state"] in ("waiting", "failed", "unavailable")
+                needs_slot = not prior or (rebind and prior["state"] == "waiting")
+                if needs_slot and available <= 0:
+                    return False, index
+
+                owner = prior["source_id"] if prior and not rebind else source_id
+                occurrence_id = self._db.execute(SAVE_OCCURRENCE, (
+                    identity["namespace"], occurrence.external_key, identity["source_type"], owner,
+                    _json(occurrence.locator), occurrence.source_created_at, occurrence.source_url,
+                    occurrence.original_name, occurrence.text, _json(occurrence.metadata), occurrence.metadata_version,
+                    occurrence.size, occurrence.media_type, now,
+                )).fetchone()[0]
+                if not prior:
+                    self._db.execute("""
+                        INSERT INTO download_jobs (occurrence_id, state, next_at, queued_at)
+                        VALUES (?, 'waiting', ?, ?)
+                    """, (occurrence_id, now, now))
+                if needs_slot:
+                    available -= 1
+
+            self._db.execute("""
+                UPDATE scan_scopes SET cursor_json = ?, next_at = ?, attempts = 0,
+                    last_success_at = ?, last_error = ? WHERE source_id = ? AND scope_key = ?
+            """, (_json(cursor), next_at, now, warning, source_id, scope_key))
+            return True, len(occurrences)
+
+    def set_scan_error(self, scope, error, next_at):
+        self._db.execute("""
+            UPDATE scan_scopes SET last_error = ?, next_at = ?, attempts = attempts + 1
+            WHERE source_id = ? AND scope_key = ?
+        """, (error, next_at, scope["source_id"], scope["scope_key"]))
+
+    def pause_namespace(self, namespace, until, error):
+        self._db.execute("""
+            INSERT INTO namespace_pauses (namespace, until_at, error) VALUES (?, ?, ?)
+            ON CONFLICT (namespace) DO UPDATE SET until_at = excluded.until_at, error = excluded.error
+            WHERE excluded.until_at >= namespace_pauses.until_at
+        """, (namespace, until, error))
+
+    def get_namespace_pauses(self, now):
+        rows = self._db.execute("""
+            SELECT namespace, until_at AS until, error FROM namespace_pauses
+            WHERE until_at > ? ORDER BY until_at, namespace
+        """, (now,))
+        return [dict(row) for row in rows]
+
+    def get_pending(self, now, active_source_ids, limit):
+        active_source_ids = tuple(active_source_ids)
+        if not active_source_ids or limit <= 0:
+            return []
+
+        candidates = f"""FROM download_jobs AS j
+            JOIN media_occurrences AS o ON o.id = j.occurrence_id
+            WHERE j.state = 'waiting' AND j.next_at <= ? AND {SOURCE_ENABLED}
+                AND o.source_id IN (SELECT value FROM json_each(?))
+        """
+        params = (now, _json(active_source_ids))
+        if self._db.execute(f"SELECT 1 {candidates} LIMIT 1", params).fetchone() is None:
+            return []
+
+        with self._transaction():
+            rows = self._db.execute(f"""
+                SELECT {JOB_COLUMNS} {candidates} ORDER BY j.next_at, j.id LIMIT ?
+            """, (*params, limit)).fetchall()
+            self._db.executemany("UPDATE download_jobs SET state = 'downloading' WHERE id = ?",
+                                 ((row["id"],) for row in rows))
+            return [_job_from_row(row) for row in rows]
+
+    def stage(self, job_id, stage):
+        result = self._db.execute("""
+            UPDATE download_jobs SET state = 'staged', staged_hash = ?, staged_size = ?,
+                staged_media_type = ?, staged_temp_name = ? WHERE id = ? AND state = 'downloading'
+        """, (stage["hash"], stage["size"], stage["media_type"], stage["temp_name"], job_id))
+        if not result.rowcount:
+            raise ValueError(f"Download job {job_id} is not active")
+
+    def get_staged(self):
+        rows = self._db.execute(f"""
+            SELECT {JOB_COLUMNS} FROM download_jobs AS j
+            JOIN media_occurrences AS o ON o.id = j.occurrence_id
+            WHERE j.state = 'staged' ORDER BY j.id
+        """)
+        return [_job_from_row(row) for row in rows]
+
+    def finish(self, job_id, media, now):
+        with self._transaction():
+            job = self._db.execute("""
+                SELECT occurrence_id FROM download_jobs
+                WHERE id = ? AND state = 'staged' AND staged_hash = ? AND staged_size = ?
+            """, (job_id, media["hash"], media["size"])).fetchone()
+            if job is None:
+                raise ValueError(f"Download job {job_id} has no matching staged file")
+
+            self._db.execute("""
+                INSERT INTO media (blake3, size, media_type, storage_key, first_saved_at) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (blake3) DO NOTHING
+            """, (media["hash"], media["size"], media["media_type"], media["storage_key"], now))
+            media_id = self._db.execute("SELECT id FROM media WHERE blake3 = ?", (media["hash"],)).fetchone()[0]
+            self._db.execute("UPDATE media_occurrences SET media_id = ?, linked_at = ? WHERE id = ?",
+                             (media_id, now, job["occurrence_id"]))
+            self._db.execute("""
+                UPDATE download_jobs SET state = 'done', last_error = NULL, staged_hash = NULL,
+                    staged_size = NULL, staged_media_type = NULL, staged_temp_name = NULL WHERE id = ?
+            """, (job_id,))
+            return media_id
+
+    def fail(self, job_id, *, state, error, next_at, increment=True):
+        self._db.execute("""
+            UPDATE download_jobs SET state = ?, last_error = ?, next_at = ?, attempts = attempts + ?,
+                staged_hash = NULL, staged_size = NULL, staged_media_type = NULL, staged_temp_name = NULL
+            WHERE id = ? AND state IN ('downloading', 'staged')
+        """, (state, error, next_at, int(increment), job_id))
+
+    def retry(self, job_id, now):
+        result = self._db.execute("""
+            UPDATE download_jobs SET state = 'waiting', next_at = ?, queued_at = ?, attempts = 0, last_error = NULL
+            WHERE id = ? AND state IN ('failed', 'unavailable')
+        """, (now, now, job_id))
+        return result.rowcount > 0
+
+    def status(self, now):
+        scopes = self._db.execute("""
+            SELECT source_id AS sourceId, scope_key AS scopeKey, source_type AS sourceType,
+                namespace, next_at AS nextAt, attempts, last_success_at AS lastSuccessAt,
+                last_error AS lastError, enabled,
+                CASE WHEN enabled = 1 THEN max(0, ? - next_at) END AS overdueMs
+            FROM scan_scopes ORDER BY source_id, scope_key
+        """, (now,))
+        queue = dict.fromkeys(("waiting", "downloading", "staged", "done", "failed", "unavailable"), 0)
+        queue.update(self._db.execute("SELECT state, count(*) FROM download_jobs GROUP BY state"))
+        oldest_pending_at, parked = self._db.execute(f"""
+            SELECT min(j.queued_at) FILTER (WHERE j.state <> 'waiting' OR {SOURCE_ENABLED}),
+                count(*) FILTER (WHERE j.state = 'waiting' AND NOT {SOURCE_ENABLED})
+            FROM download_jobs AS j JOIN media_occurrences AS o ON o.id = j.occurrence_id
+            WHERE j.state IN ('waiting', 'downloading', 'staged')
+        """).fetchone()
+        errors = self._db.execute("""
+            SELECT j.id, o.source_id AS sourceId, j.state, j.last_error AS error
+            FROM download_jobs AS j JOIN media_occurrences AS o ON o.id = j.occurrence_id
+            WHERE j.last_error IS NOT NULL ORDER BY j.id DESC LIMIT 20
+        """)
+        return {
+            "scopes": [dict(row) for row in scopes],
+            "queue": queue,
+            "oldestPendingAt": oldest_pending_at,
+            "oldestPendingAgeMs": max(0, now - oldest_pending_at) if oldest_pending_at is not None else None,
+            "parked": parked,
+            "errors": [dict(row) for row in errors],
+            "pauses": self.get_namespace_pauses(now),
+        }

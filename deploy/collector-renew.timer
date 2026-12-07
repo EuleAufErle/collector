@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the Collector IP certificate twice a day
+
+[Timer]
+OnCalendar=*-*-* 02,14:00:00
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

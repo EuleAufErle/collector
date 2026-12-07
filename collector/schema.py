@@ -1,0 +1,119 @@
+SCHEMA_VERSION = 1
+
+INITIAL_SCHEMA = """
+  CREATE TABLE scan_scopes (
+    source_id TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    namespace TEXT NOT NULL,
+    cursor_json TEXT CHECK (cursor_json IS NULL OR json_valid(cursor_json)),
+    enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+    next_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_success_at INTEGER,
+    last_error TEXT,
+    PRIMARY KEY (source_id, scope_key)
+  ) STRICT;
+
+  CREATE INDEX scan_scopes_due ON scan_scopes (next_at, source_id, scope_key)
+    WHERE enabled = 1;
+
+  CREATE TABLE namespace_pauses (
+    namespace TEXT PRIMARY KEY,
+    until_at INTEGER NOT NULL,
+    error TEXT NOT NULL
+  ) STRICT;
+
+  CREATE TABLE media (
+    id INTEGER PRIMARY KEY,
+    blake3 TEXT NOT NULL UNIQUE CHECK (length(blake3) = 64),
+    storage_key TEXT NOT NULL UNIQUE,
+    size INTEGER NOT NULL CHECK (size >= 0),
+    media_type TEXT NOT NULL,
+    first_saved_at INTEGER NOT NULL
+  ) STRICT;
+
+  CREATE INDEX media_gallery ON media (first_saved_at, id);
+
+  CREATE TABLE media_occurrences (
+    id INTEGER PRIMARY KEY,
+    namespace TEXT NOT NULL,
+    external_key TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    locator_json TEXT NOT NULL CHECK (json_valid(locator_json)),
+    source_created_at INTEGER,
+    source_url TEXT,
+    original_name TEXT,
+    source_text TEXT,
+    metadata_json TEXT NOT NULL CHECK (json_valid(metadata_json)),
+    metadata_version INTEGER NOT NULL CHECK (metadata_version > 0),
+    expected_size INTEGER CHECK (expected_size >= 0),
+    expected_media_type TEXT,
+    discovered_at INTEGER NOT NULL,
+    media_id INTEGER REFERENCES media (id),
+    linked_at INTEGER,
+    UNIQUE (namespace, external_key)
+  ) STRICT;
+
+  CREATE INDEX media_occurrences_media ON media_occurrences (media_id);
+  CREATE INDEX media_occurrences_source ON media_occurrences (source_type, source_created_at);
+
+  CREATE TABLE download_jobs (
+    id INTEGER PRIMARY KEY,
+    occurrence_id INTEGER NOT NULL UNIQUE REFERENCES media_occurrences (id),
+    state TEXT NOT NULL CHECK (state IN ('waiting', 'downloading', 'staged', 'done', 'failed', 'unavailable')),
+    next_at INTEGER NOT NULL,
+    queued_at INTEGER NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_error TEXT,
+    staged_hash TEXT CHECK (length(staged_hash) = 64),
+    staged_size INTEGER CHECK (staged_size >= 0),
+    staged_media_type TEXT,
+    staged_temp_name TEXT,
+    CHECK (
+      (state = 'staged' AND staged_hash IS NOT NULL AND staged_size IS NOT NULL
+        AND staged_media_type IS NOT NULL AND staged_temp_name IS NOT NULL)
+      OR
+      (state <> 'staged' AND staged_hash IS NULL AND staged_size IS NULL
+        AND staged_media_type IS NULL AND staged_temp_name IS NULL)
+    )
+  ) STRICT;
+
+  CREATE INDEX download_jobs_due ON download_jobs (next_at, id) WHERE state = 'waiting';
+  CREATE INDEX download_jobs_active ON download_jobs (state, queued_at)
+    WHERE state IN ('waiting', 'downloading', 'staged');
+
+  CREATE TABLE tag_sessions (
+    id INTEGER PRIMARY KEY,
+    media_id INTEGER NOT NULL REFERENCES media (id),
+    created_at INTEGER NOT NULL
+  ) STRICT;
+
+  CREATE INDEX tag_sessions_media ON tag_sessions (media_id, id);
+
+  CREATE TABLE tag_session_items (
+    session_id INTEGER NOT NULL REFERENCES tag_sessions (id),
+    tag TEXT NOT NULL CHECK (length(tag) > 0),
+    PRIMARY KEY (session_id, tag)
+  ) STRICT;
+
+  CREATE INDEX tag_session_items_tag ON tag_session_items (tag, session_id);
+
+  CREATE TABLE media_review (
+    media_id INTEGER PRIMARY KEY REFERENCES media (id),
+    is_relevant INTEGER NOT NULL CHECK (is_relevant IN (0, 1)),
+    version INTEGER NOT NULL CHECK (version > 0),
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+
+  CREATE INDEX media_review_relevance ON media_review (is_relevant, media_id);
+
+  CREATE TABLE media_review_history (
+    media_id INTEGER NOT NULL REFERENCES media (id),
+    version INTEGER NOT NULL CHECK (version > 0),
+    is_relevant INTEGER NOT NULL CHECK (is_relevant IN (0, 1)),
+    changed_at INTEGER NOT NULL,
+    PRIMARY KEY (media_id, version)
+  ) STRICT;
+"""

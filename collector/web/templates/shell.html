@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="{{csrf}}">
+  <title>Collector</title>
+  <link rel="stylesheet" href="/assets/app.css">
+  <script src="/assets/app.js" defer></script>
+</head>
+<body>
+  <div class="cp">
+    <header class="cp-header">
+      <button class="cp-wordmark" type="button" data-page="gallery" aria-label="Collector, открыть галерею">
+        <span class="cp-logo" aria-hidden="true"><span class="cp-layers"></span></span>Collector
+      </button>
+      <nav class="cp-nav" aria-label="Разделы Collector">
+        <button type="button" data-page="gallery" aria-current="page">Галерея</button>
+        <button type="button" data-page="sources">Сбор</button>
+      </nav>
+      <button class="cp-account" type="button" data-page="access">
+        <span class="cp-glyph" aria-hidden="true">◈</span>Доступ
+      </button>
+    </header>
+
+    <main>
+      <section class="cp-workspace" data-screen="gallery" aria-labelledby="gallery-title">
+        <div class="cp-heading">
+          <div><h1 id="gallery-title">Галерея</h1><p>Личный архив медиа</p></div>
+          <span class="cp-count" data-count role="status"></span>
+        </div>
+        <div class="cp-filter-bar">
+          <label class="cp-search">
+            <span class="cp-search-icon" aria-hidden="true"></span>
+            <input type="search" data-search aria-label="Поиск в галерее"
+              placeholder="Поиск по имени, посту или тегу" maxlength="160">
+          </label>
+          <select data-board aria-label="Источник"><option value="">Все источники</option></select>
+          <select data-kind aria-label="Тип файла">
+            <option value="">Все типы</option>
+            <option value="image">Изображения</option>
+            <option value="video">Видео</option>
+            <option value="other">Другие файлы</option>
+          </select>
+        </div>
+        <div class="cp-filters" role="group" aria-label="Оценка медиа">
+          <button type="button" data-filter="" aria-pressed="true">Все</button>
+          <button type="button" data-filter="new" aria-pressed="false">Без оценки</button>
+          <button type="button" data-filter="yes" aria-pressed="false">Актуальные</button>
+          <button type="button" data-filter="no" aria-pressed="false">Неактуальные</button>
+        </div>
+        <div class="cp-grid" data-grid></div>
+        <div class="cp-empty" data-gallery-message role="status">
+          <span class="cp-search-icon" aria-hidden="true"></span>
+          <h2 data-gallery-title>Загружаем галерею…</h2>
+          <p data-gallery-text></p>
+          <button type="button" data-retry-gallery hidden>Повторить</button>
+        </div>
+        <div class="cp-more">
+          <button type="button" data-more hidden>Показать ещё</button>
+        </div>
+      </section>
+
+      <section class="cp-workspace" data-screen="viewer" aria-label="Просмотр медиа" hidden>
+        <div class="cp-viewbar">
+          <button class="cp-plain" type="button" data-page="gallery" data-back>
+            <span class="cp-glyph" aria-hidden="true">←</span>В галерею
+          </button>
+          <div class="cp-pagination" aria-label="Навигация по файлам">
+            <button class="cp-icon" type="button" data-prev aria-label="Предыдущий файл">
+              <span class="cp-chevron cp-left" aria-hidden="true"></span>
+            </button>
+            <span data-position></span>
+            <button class="cp-icon" type="button" data-next aria-label="Следующий файл">
+              <span class="cp-chevron" aria-hidden="true"></span>
+            </button>
+          </div>
+        </div>
+        <div class="cp-view">
+          <div class="cp-media-panel">
+            <div class="cp-media" data-media></div>
+            <div class="cp-file">
+              <div><h1 data-filename></h1><p data-filemeta></p></div>
+              <a class="cp-button" data-download download hidden>
+                <span class="cp-glyph" aria-hidden="true">↓</span>Скачать
+              </a>
+            </div>
+          </div>
+          <aside class="cp-inspector" aria-label="Оценка и метаданные файла">
+            <div class="cp-review">
+              <div class="cp-review-heading">
+                <h2>Актуальность</h2>
+                <span class="cp-status" data-current-rating role="status"></span>
+              </div>
+              <div class="cp-review-actions">
+                <button type="button" data-rate="yes" aria-pressed="false" disabled>
+                  <span class="cp-glyph" aria-hidden="true">✓</span>Актуально
+                </button>
+                <button type="button" data-rate="no" aria-pressed="false" disabled>
+                  <span class="cp-glyph" aria-hidden="true">×</span>Неактуально
+                </button>
+              </div>
+              <p class="cp-feedback" data-review-feedback role="status"></p>
+            </div>
+            <div class="cp-inspector-nav" role="group" aria-label="Данные о медиа">
+              <button type="button" data-section="tags" aria-pressed="true">Теги</button>
+              <button type="button" data-section="posts" aria-pressed="false">Публикации</button>
+              <button type="button" data-section="history" aria-pressed="false">История</button>
+            </div>
+            <div data-panel="tags">
+              <div class="cp-tag-list" data-tags aria-label="Теги файла"></div>
+              <form class="cp-tag-form" data-tag-form>
+                <input data-tag type="text" aria-label="Новый тег" placeholder="Новый тег" maxlength="32" required disabled>
+                <button class="cp-icon" type="submit" data-add-tag aria-label="Добавить тег" disabled>
+                  <span class="cp-glyph" aria-hidden="true">+</span>
+                </button>
+              </form>
+              <button class="cp-primary" type="button" data-save-tags disabled>Сохранить теги</button>
+              <p class="cp-feedback" data-tag-feedback role="status"></p>
+            </div>
+            <div class="cp-detail-list" data-panel="posts" hidden></div>
+            <div class="cp-detail-list" data-panel="history" hidden></div>
+          </aside>
+        </div>
+      </section>
+
+      <section class="cp-workspace" data-screen="sources" aria-labelledby="sources-title" hidden>
+        <div class="cp-heading">
+          <div><h1 id="sources-title">Сбор</h1><p>Состояние источников и очереди</p></div>
+          <button type="button" data-refresh-status>Обновить</button>
+        </div>
+        <div class="cp-totals" data-totals></div>
+        <div class="cp-source-list" data-scopes hidden></div>
+        <div data-queue-errors></div>
+        <p data-status-feedback role="status"></p>
+      </section>
+
+      <section class="cp-workspace" data-screen="access" aria-labelledby="access-title" hidden>
+        <div class="cp-heading"><div><h1 id="access-title">Доступ</h1><p>Учётная запись владельца</p></div></div>
+        <div class="cp-access-grid">
+          <section class="cp-access-box" aria-label="Способ входа">
+            <span class="cp-glyph" aria-hidden="true">⚿</span>
+            <h2>Локальная учётная запись</h2><p>Вход по логину и ключу доступа</p>
+          </section>
+          <section class="cp-access-box" aria-label="Текущая сессия">
+            <span class="cp-glyph" aria-hidden="true">▣</span>
+            <h2>Этот браузер</h2><p>Текущая сессия</p>
+            <button class="cp-button" type="button" data-logout>
+              <span class="cp-glyph" aria-hidden="true">↪</span>Выйти
+            </button>
+            <p class="cp-feedback" data-logout-feedback role="status"></p>
+          </section>
+        </div>
+      </section>
+    </main>
+
+    <footer class="cp-footer"><span>Collector</span></footer>
+  </div>
+
+  <template data-tile>
+    <button type="button" class="cp-tile">
+      <span class="cp-thumb">
+        <span class="cp-thumb-placeholder" data-thumb-placeholder aria-hidden="true"></span>
+        <img alt="" loading="lazy" decoding="async">
+        <span class="cp-time" data-video-badge aria-hidden="true" hidden>▶ Видео</span>
+      </span>
+      <span class="cp-tile-info"><span><strong></strong><small></small></span><span class="cp-dot" aria-hidden="true"></span></span>
+    </button>
+  </template>
+</body>
+</html>
