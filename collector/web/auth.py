@@ -253,12 +253,18 @@ class Auth:
     def _template(self) -> str:
         return files('collector.web').joinpath('templates', 'login.html').read_text(encoding='utf-8')
 
+    @cached_property
+    def _mobile_template(self) -> str:
+        return files('collector.web').joinpath('templates', 'mobile-login.html').read_text(encoding='utf-8')
+
     def _page(self, request: Request, status: int = 200, message: str = '') -> Response:
         csrf = request.cookies.get(LOGIN_COOKIE)
         refresh = not _is_token(csrf)
         if refresh:
             csrf = secrets.token_urlsafe(32)
-        html = self._template.replace('{{csrf}}', escape(csrf, quote=True)).replace('{{error}}', escape(message))
+        template = self._mobile_template if request.url.path == '/mobile/login' else self._template
+        html = (template.replace('{{csrf}}', escape(csrf, quote=True)).replace('{{error}}', escape(message))
+                .replace('{{owner}}', escape(self._login.decode('utf-8'), quote=True)))
         response = HTMLResponse(html, status_code=status)
         if refresh:
             response.set_cookie(LOGIN_COOKIE, csrf, max_age=LOGIN_AGE, **COOKIE_OPTIONS)
@@ -304,7 +310,8 @@ class Auth:
         if not created:
             return self._page(request, 503, 'Настройки входа изменились. Попробуйте позже.')
 
-        response = RedirectResponse('/', status_code=303)
+        destination = '/mobile/' if request.url.path == '/mobile/login' else '/'
+        response = RedirectResponse(destination, status_code=303)
         response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_AGE, **COOKIE_OPTIONS)
         response.delete_cookie(LOGIN_COOKIE, **COOKIE_OPTIONS)
         return response
@@ -318,6 +325,7 @@ class Auth:
     def routes(self) -> list[Route]:
         return [
             Route('/login', self._login_route, methods=['GET', 'POST']),
+            Route('/mobile/login', self._login_route, methods=['GET', 'POST']),
             Route('/logout', self._logout_route, methods=['POST']),
         ]
 
@@ -337,7 +345,7 @@ class Auth:
                 await send(message)
 
             path = scope['path']
-            if path == '/login' or path.startswith('/assets/'):
+            if path in {'/login', '/mobile/login'} or path.startswith('/assets/'):
                 await app(scope, receive, secure_send)
                 return
 
@@ -349,7 +357,8 @@ class Auth:
                 if resource or request.method not in {'GET', 'HEAD'}:
                     response = JSONResponse({'error': 'authentication_required'}, status_code=401)
                 else:
-                    response = RedirectResponse('/login', status_code=303)
+                    destination = '/mobile/login' if path in {'/mobile', '/mobile/'} else '/login'
+                    response = RedirectResponse(destination, status_code=303)
                 await response(scope, receive, secure_send)
                 return
 

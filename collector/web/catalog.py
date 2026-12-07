@@ -136,8 +136,8 @@ async def _mutation_body(request, field):
 
     value = data[field]
     if field == "is_relevant":
-        if type(value) is not bool:
-            raise _InvalidBody("is_relevant must be a boolean")
+        if value is not None and type(value) is not bool:
+            raise _InvalidBody("is_relevant must be a boolean or null")
     else:
         if not isinstance(value, list) or len(value) > 12:
             raise _InvalidBody("Expected up to 12 tags")
@@ -163,7 +163,7 @@ def _batch_ids(data, *fields):
 
 
 def _write_review(conn, media_id, version, value, now):
-    changed = (media_id, int(value), version, now)
+    changed = (media_id, value, version, now)
     conn.execute("""
         INSERT INTO media_review (media_id, is_relevant, version, updated_at) VALUES (?, ?, ?, ?)
         ON CONFLICT (media_id) DO UPDATE SET is_relevant = excluded.is_relevant,
@@ -184,6 +184,7 @@ class Catalog:
     def routes(self):
         return [
             Route("/api/media", self.list_media, methods=["GET"]),
+            Route("/api/media/sources", self.media_sources, methods=["GET"]),
             Route("/api/media/batch", self.batch, methods=["POST"]),
             Route("/api/media/export", self.export, methods=["POST"]),
             Route("/api/media/{media_id:int}", self.detail, methods=["GET"]),
@@ -213,18 +214,30 @@ class Catalog:
             if writable:
                 connection.commit()
 
+    def media_sources(self, _request):
+        with self._connect() as conn:
+            rows = conn.execute("""
+                SELECT o.source_type, json_extract(o.metadata_json, '$.board') AS board
+                FROM media_occurrences o JOIN media m ON m.id = o.media_id
+                WHERE m.retention_state = 'original' AND m.deletion_requested_at IS NULL
+                GROUP BY o.source_type, board ORDER BY o.source_type, board
+            """).fetchall()
+        return JSONResponse([dict(row) for row in rows])
+
     def list_media(self, request):
         params = request.query_params
         q, board = params.get("q", "").strip(), params.get("board", "").strip()
         source_type, storage = params.get("source_type", ""), params.get("storage", "")
         kind, review = params.get("kind", ""), params.get("review", "")
+        order = params.get("order", "newest")
         limit_value = params.get("limit", "48")
         if not re.fullmatch(r"[0-9]{1,3}", limit_value) or not 1 <= int(limit_value) <= 100:
             return _error("Limit must be from 1 to 100")
         if len(q) > 200 or len(board) > 64 or (board and not board.isprintable()):
             return _error("Search filter is too long or invalid")
-        if kind not in {"", "image", "video", "other"} or review not in {"", "new", "yes", "no"}:
-            return _error("Invalid media kind or review filter")
+        if (kind not in {"", "image", "video", "other", "visual"} or review not in {"", "new", "yes", "no"}
+                or order not in {"oldest", "newest"}):
+            return _error("Invalid media kind, review filter or order")
         if (source_type and not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", source_type)) or storage not in {
             "", "marked", "archived", "deleted",
         }:
@@ -242,11 +255,13 @@ class Catalog:
         if board or source_type:
             clauses.append("o.id IS NOT NULL")
         if review == "new":
-            clauses.append("r.media_id IS NULL")
+            clauses.append("r.is_relevant IS NULL")
         elif review:
             clauses.append("r.is_relevant = :is_relevant")
             values["is_relevant"] = int(review == "yes")
-        if kind == "other":
+        if kind == "visual":
+            clauses.append("(lower(m.media_type) LIKE 'image/%' OR lower(m.media_type) LIKE 'video/%')")
+        elif kind == "other":
             clauses.append("lower(m.media_type) NOT LIKE 'image/%' AND lower(m.media_type) NOT LIKE 'video/%'")
         elif kind:
             clauses.append("lower(m.media_type) LIKE :kind")
@@ -273,15 +288,17 @@ class Catalog:
                 values["before_time"], values["before_id"] = _cursor_decode(params["cursor"])
             except ValueError as error:
                 return _error(str(error))
-            clauses.append("(m.first_saved_at, m.id) < (:before_time, :before_id)")
+            operator = ">" if order == "oldest" else "<"
+            clauses.append(f"(m.first_saved_at, m.id) {operator} (:before_time, :before_id)")
 
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        direction = "ASC" if order == "oldest" else "DESC"
         with self._connect() as conn:
             if q:
                 conn.create_function("casefold", 1, lambda value: value.casefold() if value else "", deterministic=True)
             rows = conn.execute(f"""
                 SELECT {_PAGE_COLUMNS} {_PAGE_FROM} {where}
-                ORDER BY m.first_saved_at DESC, m.id DESC LIMIT :limit
+                ORDER BY m.first_saved_at {direction}, m.id {direction} LIMIT :limit
             """, values).fetchall()
 
         items = [_item(row) for row in rows[:limit]]
@@ -318,7 +335,8 @@ class Catalog:
         for changed_at, is_relevant in conn.execute("""
             SELECT changed_at, is_relevant FROM media_review_history WHERE media_id = ? ORDER BY version DESC
         """, (media_id,)):
-            history.append({"kind": "review", "created_at": changed_at, "is_relevant": bool(is_relevant)})
+            history.append({"kind": "review", "created_at": changed_at,
+                            "is_relevant": None if is_relevant is None else bool(is_relevant)})
         history.sort(key=lambda entry: entry["created_at"], reverse=True)
         item["history"] = history
         return item
@@ -379,7 +397,8 @@ class Catalog:
                 current_version = row["version"] if row is not None else 0
                 if current_version != version:
                     return _error("Review was changed", 409, version=current_version)
-                if row is None or bool(row["is_relevant"]) != value:
+                previous = bool(row["is_relevant"]) if row is not None and row["is_relevant"] is not None else None
+                if previous != value:
                     _write_review(conn, media_id, version + 1, value, now_ms())
             else:
                 current_version = conn.execute("SELECT coalesce(max(id), 0) FROM tag_sessions WHERE media_id = ?",

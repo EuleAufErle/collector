@@ -9,7 +9,7 @@ from pathlib import Path
 import yaml
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse
+from starlette.responses import FileResponse, HTMLResponse, RedirectResponse
 from starlette.routing import Route
 
 from ..config import ConfigLoader, log_level, protect_relevant
@@ -19,7 +19,12 @@ from .catalog import Catalog
 
 
 _WEB = Path(__file__).parent
-_ASSETS = {'app.css': 'text/css', 'app.js': 'text/javascript'}
+_ASSETS = {
+    'app.css': 'text/css', 'app.js': 'text/javascript',
+    'mobile.css': 'text/css', 'mobile.js': 'text/javascript',
+    'mobile.webmanifest': 'application/manifest+json',
+    'mobile-192.png': 'image/png', 'mobile-512.png': 'image/png',
+}
 log = logging.getLogger(__name__)
 
 
@@ -73,6 +78,7 @@ def create_app(settings: WebSettings, *, initialize_sessions: bool = True):
             raise ValueError('unsupported Collector database schema, run collector init first')
 
     shell = (_WEB / 'templates' / 'shell.html').read_text(encoding='utf-8')
+    mobile_shell = (_WEB / 'templates' / 'mobile.html').read_text(encoding='utf-8')
     auth = Auth(settings.login, settings.key_hash, settings.data_dir / 'web-sessions.sqlite')
     if initialize_sessions:
         auth.initialize()
@@ -81,13 +87,22 @@ def create_app(settings: WebSettings, *, initialize_sessions: bool = True):
     async def home(request: Request):
         return HTMLResponse(shell.replace('{{csrf}}', html.escape(request.state.csrf_token, quote=True)))
 
+    async def mobile(request: Request):
+        return HTMLResponse(mobile_shell.replace('{{csrf}}', html.escape(request.state.csrf_token, quote=True)))
+
+    async def mobile_redirect(_request: Request):
+        return RedirectResponse('/mobile/', status_code=307)
+
     async def asset(request: Request):
         name = request.path_params['name']
         if name not in _ASSETS:
             return HTMLResponse('', status_code=404)
         return FileResponse(_WEB / 'static' / name, media_type=_ASSETS[name])
 
-    routes = [Route('/', home), Route('/assets/{name}', asset), *auth.routes(), *catalog.routes()]
+    routes = [
+        Route('/', home), Route('/mobile', mobile_redirect), Route('/mobile/', mobile),
+        Route('/assets/{name}', asset), *auth.routes(), *catalog.routes(),
+    ]
     app = auth.middleware(Starlette(routes=routes))
 
     async def logged(scope, receive, send):
@@ -108,7 +123,7 @@ def create_app(settings: WebSettings, *, initialize_sessions: bool = True):
             path = scope.get('path', '')
             if path.startswith('/assets/'):
                 path = '/assets/*'
-            elif not path.startswith(('/api/', '/media/')) and path not in ('/', '/login', '/logout'):
+            elif not path.startswith(('/api/', '/media/')) and path not in ('/', '/login', '/logout', '/mobile', '/mobile/', '/mobile/login'):
                 path = '<unknown>'
             level = logging.WARNING if status >= 400 and status != 404 else logging.INFO
             if status < 400 and (path == '/assets/*' or path.endswith('/preview')):

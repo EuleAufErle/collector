@@ -30,4 +30,4 @@ test = ["httpx>=0.28.1,<1"]
 include = ["collector", "collector.*"]
 
 [tool.setuptools.package-data]
-"collector.web" = ["templates/*.html", "static/*.css", "static/*.js"]
+"collector.web" = ["templates/*.html", "static/*.css", "static/*.js", "static/*.webmanifest", "static/*.png"]

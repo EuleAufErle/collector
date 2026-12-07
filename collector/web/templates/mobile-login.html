@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101e1b">
+  <title>Вход в Collector</title>
+  <link rel="manifest" href="/assets/mobile.webmanifest">
+  <link rel="stylesheet" href="/assets/mobile.css">
+</head>
+<body>
+  <main class="login">
+    <img src="/assets/mobile-192.png" alt="" width="52" height="52">
+    <h1>Collector</h1>
+    <form method="post" action="/mobile/login">
+      <input type="hidden" name="csrf" value="{{csrf}}">
+      <input type="hidden" name="login" value="{{owner}}">
+      <label for="mobile-key">Пароль владельца</label>
+      <input id="mobile-key" name="key" type="password" autocomplete="current-password" required>
+      <p class="error" role="alert">{{error}}</p>
+      <button class="primary" type="submit">Войти</button>
+    </form>
+  </main>
+</body>
+</html>

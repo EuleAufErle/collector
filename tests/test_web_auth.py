@@ -74,6 +74,18 @@ class WebAuthTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await client.get('/media/example', headers={'Range': 'bytes=0-1'})).status_code, 401)
             self.assertEqual((await client.post('/api/review')).status_code, 401)
 
+    async def test_mobile_login_has_fixed_owner_and_returns_to_mobile(self):
+        async with self.client() as client:
+            initial = await client.get('/mobile/')
+            self.assertEqual((initial.status_code, initial.headers['location']), (303, '/mobile/login'))
+            login = await client.get('/mobile/login')
+            self.assertIn('name="login" value="owner"', login.text)
+            csrf = re.search(r'name="csrf"[^>]+value="([^"]+)"', login.text).group(1)
+            answer = await client.post('/mobile/login', data={'login': 'owner', 'key': KEY, 'csrf': csrf},
+                                       headers={'Origin': ORIGIN})
+            self.assertEqual((answer.status_code, answer.headers['location']), (303, '/mobile/'))
+            self.assertIn(SESSION_COOKIE, client.cookies)
+
     async def test_login_csrf_protection_session_storage_and_logout(self):
         async with self.client() as client:
             form = await self.form(client)

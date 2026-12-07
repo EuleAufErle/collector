@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101e1b">
+  <meta name="csrf-token" content="{{csrf}}">
+  <title>Разметка · Collector</title>
+  <link rel="manifest" href="/assets/mobile.webmanifest">
+  <link rel="stylesheet" href="/assets/mobile.css">
+  <script src="/assets/mobile.js" defer></script>
+</head>
+<body>
+  <main class="review">
+    <header>
+      <h1>Разметка</h1>
+      <button type="button" data-install hidden>Установить</button>
+      <button type="button" data-logout>Выйти</button>
+    </header>
+    <details>
+      <summary>Фильтры</summary>
+      <form class="filters" data-filters>
+        <label>Источник<select name="source"><option value="">Все источники</option></select></label>
+        <label>Порядок<select name="order">
+          <option value="oldest">Сначала ранние</option>
+          <option value="newest">Сначала поздние</option>
+        </select></label>
+        <label class="check"><input name="rated" type="checkbox"> Показывать размеченные</label>
+      </form>
+    </details>
+    <section class="viewer" aria-label="Текущее медиа">
+      <div class="media" data-card></div>
+      <div class="gesture" data-gesture hidden aria-hidden="true"></div>
+    </section>
+    <footer>
+      <p class="meta" data-meta></p>
+      <div class="decisions">
+        <button type="button" data-rate="no" disabled><span aria-hidden="true">←</span> Неактуально</button>
+        <button type="button" class="primary" data-rate="yes" disabled>Актуально <span aria-hidden="true">→</span></button>
+      </div>
+      <button class="undo" type="button" data-undo disabled>↓ Отменить последнее</button>
+      <p class="feedback" data-feedback role="status"></p>
+      <button type="button" data-retry hidden>Повторить</button>
+    </footer>
+  </main>
+</body>
+</html>

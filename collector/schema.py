@@ -1,4 +1,4 @@
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 INITIAL_SCHEMA = """
   CREATE TABLE scan_scopes (
@@ -176,4 +176,28 @@ THREAD_QUEUE_SCHEMA = """
   CREATE INDEX media_occurrences_thread ON media_occurrences (
     namespace, json_extract(metadata_json, '$.board'), json_extract(metadata_json, '$.thread')
   );
+"""
+
+REVIEW_UNDO_SCHEMA = """
+  CREATE TABLE review_with_undo (
+    media_id INTEGER PRIMARY KEY REFERENCES media (id),
+    is_relevant INTEGER CHECK (is_relevant IN (0, 1)),
+    version INTEGER NOT NULL CHECK (version > 0),
+    updated_at INTEGER NOT NULL
+  ) STRICT;
+  INSERT INTO review_with_undo SELECT media_id, is_relevant, version, updated_at FROM media_review;
+  DROP TABLE media_review;
+  ALTER TABLE review_with_undo RENAME TO media_review;
+  CREATE INDEX media_review_relevance ON media_review (is_relevant, media_id);
+
+  CREATE TABLE review_history_with_undo (
+    media_id INTEGER NOT NULL REFERENCES media (id),
+    version INTEGER NOT NULL CHECK (version > 0),
+    is_relevant INTEGER CHECK (is_relevant IN (0, 1)),
+    changed_at INTEGER NOT NULL,
+    PRIMARY KEY (media_id, version)
+  ) STRICT;
+  INSERT INTO review_history_with_undo SELECT media_id, version, is_relevant, changed_at FROM media_review_history;
+  DROP TABLE media_review_history;
+  ALTER TABLE review_history_with_undo RENAME TO media_review_history;
 """

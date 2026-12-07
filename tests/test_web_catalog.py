@@ -63,6 +63,26 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["id"] for item in page["items"]], [first])
         self.assertEqual((await self.client.get("/api/media", params={"cursor": "broken!"})).status_code, 400)
 
+    async def test_mobile_order_filter_and_versioned_undo_to_unrated(self):
+        first, _ = self._media(b"first image")
+        second, _ = self._media(b"second file", media_type="application/octet-stream")
+        third, _ = self._media(b"third video", media_type="video/webm")
+        query = {"kind": "visual", "review": "new", "order": "oldest", "limit": 1}
+        page = (await self.client.get("/api/media", params=query)).json()
+        self.assertEqual([item["id"] for item in page["items"]], [first])
+        page = (await self.client.get("/api/media", params={**query, "cursor": page["next_cursor"]})).json()
+        self.assertEqual([item["id"] for item in page["items"]], [third])
+        url = f"/api/media/{first}/review"
+        vote = (await self.client.put(url, json={"is_relevant": False, "version": 0})).json()
+        undone = (await self.client.put(url, json={"is_relevant": None, "version": vote["review_version"]})).json()
+        self.assertIsNone(undone["is_relevant"])
+        self.assertEqual(undone["review_version"], 2)
+        self.assertIsNone(undone["history"][0]["is_relevant"])
+        stale = await self.client.put(url, json={"is_relevant": True, "version": 1})
+        self.assertEqual(stale.status_code, 409)
+        page = (await self.client.get("/api/media", params=query)).json()
+        self.assertEqual(page["items"][0]["id"], first)
+
     async def test_bulk_actions_and_export_of_original_archived_and_deleted(self):
         first, _ = self._media(b"first")
         second, path = self._media(b"archived")

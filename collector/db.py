@@ -3,7 +3,7 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-from .schema import INITIAL_SCHEMA, RESTORATION_SCHEMA, RETENTION_SCHEMA, SCHEMA_VERSION, THREAD_QUEUE_SCHEMA
+from .schema import INITIAL_SCHEMA, RESTORATION_SCHEMA, RETENTION_SCHEMA, REVIEW_UNDO_SCHEMA, SCHEMA_VERSION, THREAD_QUEUE_SCHEMA
 from .thread_queue import THREAD_FIELDS, THREAD_JOIN, ThreadQueue
 
 
@@ -85,7 +85,7 @@ class CollectorDB:
                 return
             if version < 0 or version > SCHEMA_VERSION:
                 raise ValueError(f"Unsupported database schema version: {version}")
-            scripts = (INITIAL_SCHEMA, RETENTION_SCHEMA, RESTORATION_SCHEMA, THREAD_QUEUE_SCHEMA)
+            scripts = (INITIAL_SCHEMA, RETENTION_SCHEMA, RESTORATION_SCHEMA, THREAD_QUEUE_SCHEMA, REVIEW_UNDO_SCHEMA)
             for script in scripts[version:]:
                 for statement in script.split(";"):
                     if statement.strip():
