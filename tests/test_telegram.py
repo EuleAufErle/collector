@@ -1,0 +1,160 @@
+import asyncio
+import importlib.util
+import unittest
+from contextlib import asynccontextmanager, closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from collector.adapters.fourchan import FourChan
+from collector.bot_config import BotConfig
+from collector.config import Config, MANUAL_SOURCE_ID, ManualConfig, SourceConfig, TelegramConfig, read_config
+from collector.db import CollectorDB
+from collector.manual_queue import parse_thread_url
+from collector.service import CollectorService
+from collector.source import MediaStream, Occurrence, ScanResult, ScopeConfig, now_ms
+from collector.storage import LocalStorage
+from collector.telegram import TelegramBot, read_logs
+from test_fourchan import HTTP, attachment, snapshot
+from test_service import eventually
+
+
+class Fixture(FourChan):
+    def __init__(self):
+        super().__init__({'boards': ['b']}, None)
+        self.calls = []
+
+    async def scan_thread(self, board, thread_id, cursor, **kwargs):
+        self.calls.append((board, thread_id))
+        return ScanResult([Occurrence('one', {}, metadata={'board': board, 'thread': thread_id, 'post': thread_id})], {})
+
+    @asynccontextmanager
+    async def open_media(self, locator):
+        async def body():
+            yield b'fixture'
+        yield MediaStream(body())
+
+
+class TelegramTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
+        self.db = self.enterContext(closing(CollectorDB(self.root / 'collector.sqlite')))
+        self.db.migrate()
+        self.storage = LocalStorage(self.root / 'media', min_free_bytes=0)
+        await self.storage.init()
+        self.yaml = self.root / 'collector.yaml'
+        self.yaml.write_text('# keep me\nsources:\n  - id: regular\n    type: 4chan\n    boards: [b]\n', encoding='utf-8')
+
+    def test_canonical_urls_support_fragments_and_validate_the_domain(self):
+        self.assertEqual(parse_thread_url('https://boards.4chan.org/biz/thread/00052/example#p990'), ('4chan', 'biz', 52))
+        self.assertEqual(parse_thread_url('https://2ch.hk/pr/res/42.html?foo=bar#55'), ('2ch', 'pr', 42))
+        self.assertIsNone(parse_thread_url('https://boards.4chan.org.evil.example/pr/thread/42'))
+        self.assertIsNone(parse_thread_url('https://evil.example@2ch.org/pr/res/42.html'))
+
+    async def test_bot_owner_only_duplicate_and_confirmed_rewatch(self):
+        bot = TelegramBot(None, self.db, self.yaml, self.root, TelegramConfig('test-only', 12))
+        messages = []
+
+        async def transport(method, payload):
+            if method == 'sendMessage':
+                messages.append(payload)
+
+        bot.api = transport
+        url = 'https://2ch.hk/pr/res/42.html#666'
+        key = ('2ch', 'pr', 42)
+
+        async def incoming(sender, kind):
+            await bot.dispatch({'message': {'text': url, 'from': {'id': sender}, 'chat': {'id': 12, 'type': kind}}})
+
+        await incoming(99, 'private')
+        await incoming(12, 'group')
+        self.assertFalse(messages)
+        self.assertIsNone(self.db.manual.row(key))
+        await incoming(12, 'private')
+        await incoming(12, 'private')
+        self.assertIn('уже отслеживается', messages[-1]['text'])
+        self.db.manual.remove(key)
+        await CollectorService(self.db, self.storage, read_config(self.yaml, None))._clean_removed(set())
+        await incoming(12, 'private')
+        button = messages[-1]['reply_markup']['inline_keyboard'][0][0]
+        self.assertEqual(button['text'], 'Снова отслеживать')
+        self.assertEqual(self.db.manual.row(key)['state'], 'removed')
+        await bot.dispatch({'callback_query': {'id': 'callback', 'data': button['callback_data'], 'from': {'id': 12},
+                                               'message': {'chat': {'id': 12, 'type': 'private'}}}})
+        self.assertEqual(self.db.manual.row(key)['state'], 'active')
+        self.assertEqual(self.db.manual.row(key)['generation'], 3)
+
+    async def test_manual_adapter_bypasses_the_catalog_and_source_filter(self):
+        http = HTTP()
+        http.responses.append(snapshot(attachment(42, 4200, sub='Unlisted thread')))
+        adapter = FourChan({'boards': ['b'], 'thread_include': ['unrelated keyword']}, http)
+        result = await adapter.scan_thread('po', 42, None, timeout_s=4)
+        self.assertEqual([url for url, _ in http.requests], ['https://a.4cdn.org/po/thread/42.json'])
+        self.assertEqual(result.occurrences[0].metadata['threadTitle'], 'Unlisted thread')
+        self.assertEqual(result.cursor['lastPost'], 42)
+
+    async def test_manual_queue_polls_unconfigured_board_and_respects_pause(self):
+        fixture = Fixture()
+        config = Config(None, {}, [], min_free_bytes=0, manual_threads=ManualConfig(60_000, 999, 20, 50),
+                        manual_adapters={'4chan': fixture})
+        self.db.manual.add(('4chan', 'zz', 90))
+        self.db.set_control('paused', '1')
+        task = asyncio.create_task(CollectorService(self.db, self.storage, config, tick_s=0.01).run())
+        try:
+            await asyncio.sleep(0.12)
+            self.assertEqual(fixture.calls, [])
+            self.db.set_control('paused', '0')
+            await eventually(lambda: self.db.status(now_ms())['queue']['done'] == 1)
+            self.assertEqual(fixture.calls, [('zz', 90)])
+            self.assertEqual(self.db.status(now_ms())['retention'][0]['source_id'], MANUAL_SOURCE_ID)
+            self.assertEqual(self.db.status(now_ms())['retention'][0]['original_bytes'], 7)
+        finally:
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+    async def test_removing_regular_source_clears_queue_and_keeps_downloaded(self):
+        fixture = Fixture()
+        scopes = [ScopeConfig('regular', 'b', '4chan', '4chan')]
+        config = Config(None, {'regular': SourceConfig(fixture, 60_000)}, scopes, min_free_bytes=0)
+        self.db.sync_scopes(scopes, 1)
+        scope = {'source_id': 'regular', 'scope_key': 'b'}
+        self.db.commit_scan(scope, [Occurrence('saved', {})], None, 120_000, 100, 1)
+        worker = CollectorService(self.db, self.storage, config)
+        job, = self.db.get_pending(1, ['regular'], 1)
+        await worker._download(job)
+        self.db.commit_scan(scope, [Occurrence('waiting', {})], {'nextListAt': 120_000}, 120_000, 100, 1)
+        self.db.sync_scopes([], 2, configured_ids=set())
+        await CollectorService(self.db, self.storage, Config(None, {}, []))._clean_removed(set())
+        status = self.db.status(2)
+        self.assertEqual((status['queue']['done'], status['queue']['waiting']), (1, 0))
+        self.assertEqual(self.db._db.execute('SELECT count(*) FROM media_occurrences').fetchone()[0], 1)
+        self.assertEqual(self.db._db.execute('SELECT count(*) FROM media').fetchone()[0], 1)
+        self.assertIsNone(self.db._db.execute('SELECT cursor_json FROM scan_scopes').fetchone()[0])
+
+    @unittest.skipUnless(importlib.util.find_spec('ruamel'), 'Telegram YAML extra required')
+    def test_editor_keeps_comments_and_validates_updates(self):
+        settings = BotConfig(self.yaml, self.db)
+        _, revision = settings.read()
+        changed = settings.save(revision, 'manual', '@manual', ('poll_interval', '4m'))
+        self.assertIn('# keep me', self.yaml.read_text(encoding='utf-8'))
+        self.assertEqual(read_config(self.yaml, None).manual_threads.poll_interval_ms, 240_000)
+        with self.assertRaises(ValueError):
+            settings.save(revision, 'edit', 'regular', ('boards', ['biz']))
+        with self.assertRaises(ValueError):
+            settings.save(changed, 'manual', '@manual', ('archive_limit_percent', 120))
+        self.assertEqual(settings.read()[1], changed)
+        settings.save(changed, 'remove', 'regular')
+        self.assertEqual(read_config(self.yaml, None).sources, {})
+
+    def test_logs_are_combined_chronologically_by_exact_level(self):
+        logs = self.root / 'logs'
+        logs.mkdir()
+        (logs / 'collector.log.1').write_text('2026-12-07 20:00:00,000 WARNING root old\n', encoding='utf-8')
+        (logs / 'collector.log').write_text('2026-12-07 20:03:00,000 WARNING root latest test-token\n', encoding='utf-8')
+        (logs / 'web.log').write_text('2026-12-07 20:04:00,000 ERROR root error\n'
+                                      '2026-12-07 20:02:00,000 WARNING root middle\n', encoding='utf-8')
+        result = read_logs(self.root, 'WARNING', 'test-token')
+        self.assertEqual(len(result), 3)
+        self.assertIn('old', result[0])
+        self.assertIn('middle', result[1])
+        self.assertIn('latest [скрыто]', result[2])

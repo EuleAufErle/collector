@@ -270,6 +270,14 @@ class Imageboard:
                     return True
         return False
 
+    def _with_title(self, opener, occurrences):
+        for key in self.op_fields:
+            text = _source_text(opener.get(key))
+            title = " ".join(_visible_post_text(text).split())[:120] if text else ""
+            if title:
+                return [replace(item, metadata={**item.metadata, "threadTitle": title}) for item in occurrences]
+        return occurrences
+
     @asynccontextmanager
     async def _response(self, url, *, headers, media=False):
         rate_key, min_interval = self._rate_limit(media)
@@ -340,15 +348,7 @@ class Imageboard:
                 occurrences, last_post, replies = self._thread_occurrences(
                     document, posts, board, thread["id"], thread.get("lastPost", 0)
                 )
-                title = ""
-                for key in self.op_fields:
-                    text = _source_text(posts[0].get(key))
-                    if text:
-                        title = " ".join(_visible_post_text(text).split())[:120]
-                        if title:
-                            break
-                if title:
-                    occurrences = [replace(item, metadata={**item.metadata, "threadTitle": title}) for item in occurrences]
+                occurrences = self._with_title(posts[0], occurrences)
                 snapshot_lags = _nonnegative_integer(replies) and replies < thread["replies"]
                 thread["validators"] = _validators(response)
                 thread["lastPost"] = last_post
@@ -375,7 +375,7 @@ class Imageboard:
             return []
 
     async def thread_exists(self, board, thread_id, *, timeout_s):
-        if board not in self.scopes or not _positive_integer(thread_id):
+        if not _matches(self.board_pattern, board) or not _positive_integer(thread_id):
             raise ValueError(f"{self.namespace}: invalid thread probe")
         try:
             async with asyncio.timeout(timeout_s), self._response(self._thread_url(board, thread_id), headers={}):
@@ -384,6 +384,22 @@ class Imageboard:
             if error.kind == "unavailable":
                 return False
             raise
+
+    async def scan_thread(self, board, thread_id, cursor, *, timeout_s):
+        if not _matches(self.board_pattern, board) or not _positive_integer(thread_id):
+            raise ValueError(f"{self.namespace}: invalid thread")
+        cursor = cursor or {}
+        headers = _conditional_headers(cursor.get("validators"))
+        async with asyncio.timeout(timeout_s), self._response(self._thread_url(board, thread_id), headers=headers) as response:
+            if response.status == 304:
+                return ScanResult([], cursor)
+            document = await _read_json(response, self.namespace)
+            posts = self._thread_posts(document, board, thread_id)
+            occurrences, last_post, _ = self._thread_occurrences(
+                document, posts, board, thread_id, cursor.get("lastPost", 0),
+            )
+            return ScanResult(self._with_title(posts[0], occurrences),
+                              {"lastPost": last_post, "validators": _validators(response)})
 
     async def scan(self, scope_key, cursor, *, timeout_s=None, excluded_threads=()):
         if scope_key not in self.scopes:

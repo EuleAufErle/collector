@@ -5,12 +5,14 @@ import logging
 import signal
 import sqlite3
 from contextlib import closing, nullcontext
+from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 
 import aiohttp
 import yaml
 
-from .config import read_config
+from .config import parse_config, read_config
 from .db import CollectorDB
 from .http import HttpClient
 from .run_lock import run_lock
@@ -36,6 +38,12 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser('stop', help='Stop the collector for a data directory').add_argument(
         '--data-dir', type=Path, required=True,
     )
+    telegram = commands.add_parser('telegram', help='Run the private Telegram bot')
+    telegram_commands = telegram.add_subparsers(dest='telegram_command', required=True)
+    telegram_run = telegram_commands.add_parser('run')
+    telegram_run.add_argument('--config', type=Path, required=True)
+    telegram_run.add_argument('--data-dir', type=Path)
+    telegram_commands.add_parser('stop').add_argument('--data-dir', type=Path, required=True)
     web = commands.add_parser('web', help='Configure or serve the private web archive')
     web_commands = web.add_subparsers(dest='web_command', required=True)
     for name in ('check', 'serve'):
@@ -57,7 +65,7 @@ def _check_database(path: Path) -> None:
         raise RuntimeError(f'database does not exist at {path}. Run collector init first.')
 
 
-async def _serve(service: CollectorService, stop_requested=lambda: False) -> None:
+async def _serve(service, stop_requested=lambda: False) -> None:
     loop = asyncio.get_running_loop()
     task = asyncio.current_task()
     previous = signal.signal(signal.SIGTERM, lambda *_: loop.call_soon_threadsafe(task.cancel))
@@ -69,7 +77,7 @@ async def _serve(service: CollectorService, stop_requested=lambda: False) -> Non
             worker.cancel()
         await worker
     except asyncio.CancelledError:
-        pass
+        return not task.cancelling()
     finally:
         if not worker.done():
             worker.cancel()
@@ -78,36 +86,99 @@ async def _serve(service: CollectorService, stop_requested=lambda: False) -> Non
             except asyncio.CancelledError:
                 pass
         signal.signal(signal.SIGTERM, previous)
+    return True
+
+
+def _directory(config_path, config, override):
+    directory = override or (config_path.resolve().parent / config.data_dir if config.data_dir else None)
+    if directory is None:
+        raise ValueError('specify --data-dir DIRECTORY or set data_dir in the config')
+    return directory.resolve()
 
 
 async def _run(config_path: Path, override: Path | None) -> None:
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=15)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        config = read_config(config_path, HttpClient(session))
-        directory = override
-        if directory is None and config.data_dir is not None:
-            directory = config_path.resolve().parent / config.data_dir
-        if directory is None:
-            raise ValueError('specify --data-dir DIRECTORY or set data_dir in the config')
-        directory = directory.resolve()
+        http = HttpClient(session)
+        content = config_path.read_bytes()
+        revision = observed = sha256(content).hexdigest()
+        config = parse_config(content.decode('utf-8-sig'), http)
+        directory = _directory(config_path, config, override)
         db_path = directory / 'collector.sqlite'
         _check_database(db_path)
         with (run_lock(service_lock(directory, 'collector')), service_log(directory, 'collector', config.log_level),
               stop_channel(directory, 'collector') as stop_requested, closing(CollectorDB(db_path)) as db):
             db.migrate()
-            storage = LocalStorage(directory / 'media', max_file_bytes=config.max_file_bytes,
-                                   min_free_bytes=config.min_free_bytes)
-            await storage.init()
-            print(f'Collecting {len(config.scopes)} scope(s) into {directory}', flush=True)
             log = logging.getLogger(__name__)
-            log.info('collector_started scopes=%s sources=%s', len(config.scopes), len(config.sources))
+            next_check = 0.0
+            updated = None
+            unreadable = False
+
+            def reload_requested():
+                nonlocal next_check, observed, updated, unreadable
+                if stop_requested():
+                    return True
+                clock = monotonic()
+                if clock < next_check:
+                    return False
+                next_check = clock + 1
+                try:
+                    changed = config_path.read_bytes()
+                except OSError:
+                    if not unreadable:
+                        log.warning('config_reload_unavailable')
+                    unreadable = True
+                    return False
+                unreadable = False
+                digest = sha256(changed).hexdigest()
+                if digest == observed:
+                    return False
+                observed = digest
+                try:
+                    candidate = parse_config(changed.decode('utf-8-sig'), http)
+                    if _directory(config_path, candidate, override) != directory:
+                        raise ValueError('data directory changed')
+                    db.validate_scopes(candidate.scopes)
+                except (UnicodeError, ValueError, yaml.YAMLError, sqlite3.Error):
+                    log.warning('config_reload_rejected')
+                    return False
+                updated = (candidate, digest)
+                return True
+
             try:
-                await _serve(CollectorService(db, storage, config), stop_requested)
+                while True:
+                    logging.getLogger().setLevel(config.log_level)
+                    storage = LocalStorage(directory / 'media', max_file_bytes=config.max_file_bytes,
+                                           min_free_bytes=config.min_free_bytes)
+                    await storage.init()
+                    log.info('collector_started scopes=%s sources=%s', len(config.scopes), len(config.sources))
+                    completed = await _serve(CollectorService(db, storage, config, revision=revision), reload_requested)
+                    if not completed or updated is None or stop_requested():
+                        break
+                    config, revision = updated
+                    updated = None
+                    log.info('config_reload_starting')
             except Exception:
                 log.exception('collector_failed')
                 raise
             finally:
                 log.info('collector_stopped')
+
+
+async def _run_telegram(config_path, override):
+    from .telegram import TelegramBot
+
+    config = read_config(config_path, None)
+    if config.telegram is None:
+        raise ValueError('configure telegram.token and telegram.owner_user_id')
+    directory = _directory(config_path, config, override)
+    path = directory / 'collector.sqlite'
+    _check_database(path)
+    with (run_lock(service_lock(directory, 'telegram')), service_log(directory, 'telegram', config.log_level),
+          stop_channel(directory, 'telegram') as stop_requested, closing(CollectorDB(path)) as db):
+        db.migrate()
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45, sock_connect=10)) as session:
+            await _serve(TelegramBot(session, db, config_path.resolve(), directory, config.telegram), stop_requested)
 
 
 async def _local_command(args: argparse.Namespace) -> None:
@@ -144,6 +215,12 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.command == 'run':
             asyncio.run(_run(args.config, args.data_dir))
+        elif args.command == 'telegram':
+            if args.telegram_command == 'run':
+                asyncio.run(_run_telegram(args.config, args.data_dir))
+            else:
+                stopped = request_stop(args.data_dir.resolve(), 'telegram')
+                print(f'telegram: {"stopped" if stopped else "already stopped"}')
         elif args.command == 'stop' or (args.command == 'web' and args.web_command == 'stop'):
             role = 'web' if args.command == 'web' else 'collector'
             stopped = request_stop(args.data_dir.resolve(), role)

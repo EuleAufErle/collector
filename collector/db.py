@@ -3,7 +3,12 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
-from .schema import INITIAL_SCHEMA, RESTORATION_SCHEMA, RETENTION_SCHEMA, REVIEW_UNDO_SCHEMA, SCHEMA_VERSION, THREAD_QUEUE_SCHEMA
+from .config import MANUAL_SOURCE_ID
+from .manual_queue import ManualQueue
+from .schema import (
+    INITIAL_SCHEMA, RESTORATION_SCHEMA, RETENTION_SCHEMA, REVIEW_UNDO_SCHEMA,
+    SCHEMA_VERSION, TELEGRAM_SCHEMA, THREAD_QUEUE_SCHEMA,
+)
 from .thread_queue import THREAD_FIELDS, THREAD_JOIN, ThreadQueue
 
 
@@ -13,9 +18,15 @@ JOB_COLUMNS = """
     o.expected_size AS size, o.expected_media_type AS media_type, {thread_fields}
 """.format(thread_fields=THREAD_FIELDS)
 
-SOURCE_ENABLED = """EXISTS (
+SOURCE_ENABLED = f"""(o.source_id = '{MANUAL_SOURCE_ID}' OR EXISTS (
     SELECT 1 FROM scan_scopes AS s WHERE s.source_id = o.source_id AND s.enabled = 1
-)"""
+))"""
+MANUAL_DOWNLOAD_ENABLED = f"""(o.source_id <> '{MANUAL_SOURCE_ID}' OR EXISTS (
+    SELECT 1 FROM manual_threads m WHERE m.namespace = o.namespace
+        AND m.board = json_extract(o.metadata_json, '$.board')
+        AND m.thread_id = json_extract(o.metadata_json, '$.thread') AND m.state IN ('active', 'gone')
+))"""
+SOURCE_NOT_REMOVED = """NOT EXISTS (SELECT 1 FROM source_cleanup x WHERE x.source_id = o.source_id)"""
 
 SAVE_OCCURRENCE = """
     INSERT INTO media_occurrences (
@@ -61,6 +72,7 @@ class CollectorDB:
         self._db = sqlite3.connect(location, timeout=5, isolation_level=None, uri=readonly)
         self._db.row_factory = sqlite3.Row
         self.threads = ThreadQueue(self._db)
+        self.manual = ManualQueue(self._db)
         self._db.execute("PRAGMA foreign_keys = ON")
         if not readonly:
             self._db.execute("PRAGMA synchronous = FULL")
@@ -85,23 +97,50 @@ class CollectorDB:
                 return
             if version < 0 or version > SCHEMA_VERSION:
                 raise ValueError(f"Unsupported database schema version: {version}")
-            scripts = (INITIAL_SCHEMA, RETENTION_SCHEMA, RESTORATION_SCHEMA, THREAD_QUEUE_SCHEMA, REVIEW_UNDO_SCHEMA)
+            scripts = (INITIAL_SCHEMA, RETENTION_SCHEMA, RESTORATION_SCHEMA, THREAD_QUEUE_SCHEMA,
+                       REVIEW_UNDO_SCHEMA, TELEGRAM_SCHEMA)
             for script in scripts[version:]:
                 for statement in script.split(";"):
                     if statement.strip():
                         self._db.execute(statement)
             self._db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
-    def sync_scopes(self, scopes, now):
+    def control(self, key):
+        row = self._db.execute("SELECT value FROM collector_controls WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_control(self, key, value):
+        self._db.execute("""
+            INSERT INTO collector_controls VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value
+        """, (key, value))
+
+    def paused(self):
+        return self.control('paused') == '1'
+
+    def validate_scopes(self, scopes):
+        known = {row['source_id']: row for row in self._db.execute("""
+            SELECT DISTINCT source_id, source_type, namespace FROM scan_scopes
+        """)}
+        for scope in scopes:
+            prior = known.get(scope.source_id)
+            if prior and (prior["source_type"], prior["namespace"]) != (scope.source_type, scope.namespace):
+                raise ValueError(f"Source {scope.source_id} changed type or namespace. Configure it with a new id.")
+
+    def sync_scopes(self, scopes, now, configured_ids=None):
         with self._transaction():
+            self.validate_scopes(scopes)
+            if configured_ids is not None:
+                previous = {row[0] for row in self._db.execute(
+                    """SELECT DISTINCT source_id FROM scan_scopes WHERE enabled = 1
+                       UNION SELECT DISTINCT o.source_id FROM media_occurrences o
+                         JOIN download_jobs j ON j.occurrence_id = o.id
+                         WHERE o.source_id <> ? AND o.media_id IS NULL AND j.state <> 'done'""",
+                    (MANUAL_SOURCE_ID,),
+                )}
+                self._db.executemany("INSERT OR IGNORE INTO source_cleanup VALUES (?)",
+                                     ((source_id,) for source_id in previous - set(configured_ids)))
             self._db.execute("UPDATE scan_scopes SET enabled = 0 WHERE enabled = 1")
             for scope in scopes:
-                prior = self._db.execute(
-                    "SELECT source_type, namespace FROM scan_scopes WHERE source_id = ? LIMIT 1",
-                    (scope.source_id,),
-                ).fetchone()
-                if prior and (prior["source_type"], prior["namespace"]) != (scope.source_type, scope.namespace):
-                    raise ValueError(f"Source {scope.source_id} changed type or namespace. Configure it with a new id.")
                 self._db.execute("""
                     INSERT INTO scan_scopes (source_id, scope_key, source_type, namespace, enabled, next_at)
                     VALUES (?, ?, ?, ?, 1, ?)
@@ -111,10 +150,23 @@ class CollectorDB:
     def reset_interrupted(self):
         self._db.execute("UPDATE download_jobs SET state = 'waiting' WHERE state = 'downloading'")
 
+    def reschedule_config(self, now, manual_interval):
+        with self._transaction():
+            self._db.execute("""
+                UPDATE scan_scopes SET next_at = ?, cursor_json = CASE WHEN cursor_json IS NULL THEN NULL
+                    ELSE json_set(cursor_json, '$.nextListAt', ?) END
+                WHERE enabled = 1 AND source_type IN ('4chan', '2ch')
+            """, (now, now))
+            if manual_interval is not None:
+                self._db.execute("""
+                    UPDATE manual_threads SET next_at = min(next_at, ?) WHERE state = 'active'
+                """, (now + manual_interval,))
+
     def due_scopes(self, now, paused_namespaces=(), limit=-1, paused_sources=()):
         rows = self._db.execute("""
             SELECT * FROM scan_scopes
             WHERE enabled = 1 AND next_at <= ?
+                AND source_id NOT IN (SELECT source_id FROM source_cleanup)
                 AND namespace NOT IN (SELECT value FROM json_each(?))
                 AND source_id NOT IN (SELECT value FROM json_each(?))
             ORDER BY next_at, source_id, scope_key LIMIT ?
@@ -127,16 +179,19 @@ class CollectorDB:
             scopes.append(scope)
         return scopes
 
-    def pending_count(self, paused_sources=()):
+    def pending_count(self, paused_sources=(), *, manual=None):
         return self._db.execute(f"""
             SELECT count(*) FROM download_jobs AS j
             JOIN media_occurrences AS o ON o.id = j.occurrence_id
             LEFT JOIN thread_controls t ON {THREAD_JOIN}
             WHERE j.state IN ('waiting', 'downloading', 'staged')
                 AND t.state IS NULL
+                AND {MANUAL_DOWNLOAD_ENABLED}
+                AND {SOURCE_NOT_REMOVED}
                 AND (j.state <> 'waiting' OR {SOURCE_ENABLED})
                 AND o.source_id NOT IN (SELECT value FROM json_each(?))
-        """, (_json(tuple(paused_sources)),)).fetchone()[0]
+                AND (? IS NULL OR (o.source_id = ?) = ?)
+        """, (_json(tuple(paused_sources)), manual, MANUAL_SOURCE_ID, manual)).fetchone()[0]
 
     def commit_scan(self, scope, occurrences, cursor, next_at, queue_limit, now, offset=0, warning=None, paused_sources=()):
         source_id, scope_key = scope["source_id"], scope["scope_key"]
@@ -148,46 +203,79 @@ class CollectorDB:
             if identity is None:
                 raise ValueError(f"Unknown scan scope: {source_id}/{scope_key}")
 
-            available = queue_limit - self.pending_count(paused_sources)
-            controls = {row["thread_id"]: row["state"] for row in self._db.execute("""
-                SELECT thread_id, state FROM thread_controls WHERE namespace = ? AND board = ?
-            """, (identity["namespace"], scope_key))}
-            for index in range(offset, len(occurrences)):
-                occurrence = occurrences[index]
-                thread_id = occurrence.metadata.get("thread")
-                state = controls.get(thread_id) if isinstance(thread_id, int) else None
-                if state and state != "paused":
-                    continue
-                prior = self._db.execute(f"""
-                    SELECT o.source_id, j.state, {SOURCE_ENABLED} AS active
-                    FROM media_occurrences AS o JOIN download_jobs AS j ON j.occurrence_id = o.id
-                    WHERE o.namespace = ? AND o.external_key = ?
-                """, (identity["namespace"], occurrence.external_key)).fetchone()
-                rebind = prior and not prior["active"] and prior["state"] in ("waiting", "failed", "unavailable")
-                needs_slot = not prior or (rebind and prior["state"] == "waiting")
-                if needs_slot and available <= 0 and state != "paused":
-                    return False, index
-
-                owner = prior["source_id"] if prior and not rebind else source_id
-                occurrence_id = self._db.execute(SAVE_OCCURRENCE, (
-                    identity["namespace"], occurrence.external_key, identity["source_type"], owner,
-                    _json(occurrence.locator), occurrence.source_created_at, occurrence.source_url,
-                    occurrence.original_name, occurrence.text, _json(occurrence.metadata), occurrence.metadata_version,
-                    occurrence.size, occurrence.media_type, now,
-                )).fetchone()[0]
-                if not prior:
-                    self._db.execute("""
-                        INSERT INTO download_jobs (occurrence_id, state, next_at, queued_at)
-                        VALUES (?, 'waiting', ?, ?)
-                    """, (occurrence_id, now, now))
-                if needs_slot and state != "paused":
-                    available -= 1
+            if self.paused():
+                return False, offset
+            if self.source_removed(source_id):
+                return True, offset
+            done, offset = self._save_discovered(identity, source_id, scope_key, occurrences,
+                                                 queue_limit, now, offset, paused_sources)
+            if not done:
+                return False, offset
 
             self._db.execute("""
                 UPDATE scan_scopes SET cursor_json = ?, next_at = ?, attempts = 0,
                     last_success_at = ?, last_error = ? WHERE source_id = ? AND scope_key = ?
             """, (_json(cursor), next_at, now, warning, source_id, scope_key))
             return True, len(occurrences)
+
+    def _save_discovered(self, identity, source_id, board, occurrences, queue_limit, now, offset, paused_sources):
+        namespace = identity["namespace"]
+        ordinary = source_id != MANUAL_SOURCE_ID
+        available = queue_limit - self.pending_count(paused_sources, manual=not ordinary)
+        manual = self.manual.active_ids(namespace, board) if ordinary else set()
+        controls = {row["thread_id"]: row["state"] for row in self._db.execute("""
+            SELECT thread_id, state FROM thread_controls WHERE namespace = ? AND board = ?
+        """, (namespace, board))}
+        for index in range(offset, len(occurrences)):
+            occurrence = occurrences[index]
+            number = occurrence.metadata.get("thread")
+            thread = number if type(number) is int else None
+            state = controls.get(thread)
+            if thread in manual or (state and state != "paused"):
+                continue
+            prior = self._db.execute(f"""
+                SELECT o.source_id, j.state, {SOURCE_ENABLED} AS active
+                FROM media_occurrences AS o JOIN download_jobs AS j ON j.occurrence_id = o.id
+                WHERE o.namespace = ? AND o.external_key = ?
+            """, (namespace, occurrence.external_key)).fetchone()
+            rebind = prior and not prior["active"] and prior["state"] in ("waiting", "failed", "unavailable")
+            promote = prior and not ordinary and prior["state"] == "waiting" and prior["source_id"] != source_id
+            needs_slot = not prior or promote or (rebind and prior["state"] == "waiting")
+            if needs_slot and available <= 0 and state != "paused":
+                return False, index
+            owner = source_id if not prior or rebind or promote else prior["source_id"]
+            occurrence_id = self._db.execute(SAVE_OCCURRENCE, (
+                namespace, occurrence.external_key, identity["source_type"], owner,
+                _json(occurrence.locator), occurrence.source_created_at, occurrence.source_url,
+                occurrence.original_name, occurrence.text, _json(occurrence.metadata), occurrence.metadata_version,
+                occurrence.size, occurrence.media_type, now,
+            )).fetchone()[0]
+            if not prior:
+                self._db.execute("""
+                    INSERT INTO download_jobs (occurrence_id, state, next_at, queued_at)
+                    VALUES (?, 'waiting', ?, ?)
+                """, (occurrence_id, now, now))
+            if needs_slot and state != "paused":
+                available -= 1
+        return True, len(occurrences)
+
+    def commit_manual(self, row, result, next_at, queue_limit, now, offset, paused_sources):
+        key = (row['namespace'], row['board'], row['thread_id'])
+        with self._transaction():
+            current = self.manual.row(key)
+            if current['state'] != 'active' or current['generation'] != row['generation'] or self.threads.state(key):
+                return True, offset
+            if self.paused():
+                return False, offset
+            identity = {'source_type': key[0], 'namespace': key[0]}
+            done, offset = self._save_discovered(identity, MANUAL_SOURCE_ID, key[1], result.occurrences,
+                                                 queue_limit, now, offset, paused_sources)
+            if done:
+                self._db.execute("""
+                    UPDATE manual_threads SET cursor_json = ?, next_at = ?, attempts = 0, last_error = NULL
+                    WHERE namespace = ? AND board = ? AND thread_id = ?
+                """, (_json(result.cursor), next_at, *key))
+            return done, offset
 
     def set_scan_error(self, scope, error, next_at):
         self._db.execute("""
@@ -209,7 +297,7 @@ class CollectorDB:
         """, (now,))
         return [dict(row) for row in rows]
 
-    def get_pending(self, now, active_source_ids, limit):
+    def get_pending(self, now, active_source_ids, limit, paused_namespaces=()):
         active_source_ids = tuple(active_source_ids)
         if not active_source_ids or limit <= 0:
             return []
@@ -219,13 +307,18 @@ class CollectorDB:
             LEFT JOIN thread_controls t ON {THREAD_JOIN}
             WHERE j.state = 'waiting' AND j.next_at <= ? AND {SOURCE_ENABLED}
                 AND t.state IS NULL
+                AND {MANUAL_DOWNLOAD_ENABLED}
+                AND {SOURCE_NOT_REMOVED}
                 AND o.source_id IN (SELECT value FROM json_each(?))
+                AND o.namespace NOT IN (SELECT value FROM json_each(?))
         """
-        params = (now, _json(active_source_ids))
+        params = (now, _json(active_source_ids), _json(tuple(paused_namespaces)))
         if self._db.execute(f"SELECT 1 {candidates} LIMIT 1", params).fetchone() is None:
             return []
 
         with self._transaction():
+            if self.paused():
+                return []
             rows = self._db.execute(f"""
                 SELECT {JOB_COLUMNS} {candidates} ORDER BY j.next_at, j.id LIMIT ?
             """, (*params, limit)).fetchall()
@@ -246,7 +339,9 @@ class CollectorDB:
             SELECT {JOB_COLUMNS} FROM download_jobs AS j
             JOIN media_occurrences AS o ON o.id = j.occurrence_id
             LEFT JOIN thread_controls t ON {THREAD_JOIN}
-            WHERE j.state = 'staged' AND (? OR t.state IS NULL) ORDER BY j.id
+            WHERE j.state = 'staged'
+                AND (? OR (t.state IS NULL AND {MANUAL_DOWNLOAD_ENABLED} AND {SOURCE_NOT_REMOVED}))
+            ORDER BY j.id
         """, (include_blocked,))
         return [_job_from_row(row) for row in rows]
 
@@ -259,7 +354,7 @@ class CollectorDB:
             """, (job_id, media["hash"], media["size"])).fetchone()
             if job is None:
                 raise ValueError(f"Download job {job_id} has no matching staged file")
-            if self.threads.state((job["namespace"], job["board"], job["thread_id"])):
+            if self.paused() or self.job_blocked(job["source_id"], (job["namespace"], job["board"], job["thread_id"])):
                 return None
 
             self._db.execute("""
@@ -322,4 +417,19 @@ class CollectorDB:
             "errors": [dict(row) for row in errors],
             "pauses": self.get_namespace_pauses(now),
             "retention": usage_rows(self._db),
+            "paused": self.paused(),
         }
+
+    def job_blocked(self, source_id, key):
+        if self.threads.state(key):
+            return True
+        if source_id == MANUAL_SOURCE_ID:
+            entry = self.manual.row(key)
+            return not entry or entry['state'] in ('removing', 'removed')
+        return self.source_removed(source_id)
+
+    def source_removed(self, source_id):
+        return self._db.execute("SELECT 1 FROM source_cleanup WHERE source_id = ?", (source_id,)).fetchone() is not None
+
+    def schedule_source_removal(self, source_id):
+        self._db.execute("INSERT OR IGNORE INTO source_cleanup VALUES (?)", (source_id,))

@@ -135,7 +135,7 @@ class Retention:
                 INSERT INTO retention_sources (source_id, originals_limit, archive_limit, batch_bytes)
                 VALUES (?, ?, ?, ?)
             """, ((source_id, policy.originals_limit_bytes, policy.archive_limit_bytes, policy.batch_bytes)
-                  for source_id, policy in self.config.sources.items()))
+                  for source_id, policy in self.config.retention_policies.items()))
         await self.recover()
 
     def _members(self, archive_id):
@@ -296,7 +296,7 @@ class Retention:
         """).fetchall()
         for media in requests:
             media_id, source_id, archive_id = media['id'], media['owner_source_id'], media['archive_id']
-            policy = self.config.sources.get(source_id)
+            policy = self.config.retention_policies.get(source_id)
             limit = policy.originals_limit_bytes if policy else DEFAULT_ORIGINALS_LIMIT_BYTES
             original_bytes = self.connection.execute("""
                 SELECT coalesce(sum(size), 0) FROM media
@@ -332,7 +332,7 @@ class Retention:
                     log.warning('empty_archive_cleanup_deferred archive=%s error=%s', archive_id, exc)
 
     async def maintain(self, source_id, *, incoming=0):
-        policy = self.config.sources[source_id]
+        policy = self.config.retention_policies[source_id]
         used = self.connection.execute("""
             SELECT coalesce(sum(size), 0) FROM media
             WHERE owner_source_id = ? AND retention_state = 'original'

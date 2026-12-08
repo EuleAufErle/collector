@@ -49,7 +49,7 @@ def _token(path: Path):
 
 
 def service_lock(directory: Path, role: str) -> Path:
-    return directory / ('.run-lock.sqlite' if role == 'collector' else '.web-lock.sqlite')
+    return directory / ('.run-lock.sqlite' if role == 'collector' else f'.{role}-lock.sqlite')
 
 
 @contextmanager

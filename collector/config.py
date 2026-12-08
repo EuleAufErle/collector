@@ -14,6 +14,8 @@ _ADAPTERS = {'4chan': FourChan, '2ch': TwoCh}
 _UNITS = {'ms': 1, 's': 1000, 'm': 60_000, 'h': 3_600_000, 'd': 86_400_000}
 _MIB = 1024 * 1024
 DEFAULT_ORIGINALS_LIMIT_BYTES = 1024 * _MIB
+MANUAL_SOURCE_ID = '@manual'
+POLICY_FIELDS = ('poll_interval', 'originals_limit_mib', 'removal_batch_percent', 'archive_limit_percent')
 
 
 class ConfigLoader(yaml.SafeLoader):
@@ -31,14 +33,7 @@ ConfigLoader.yaml_implicit_resolvers = {
 ConfigLoader.add_implicit_resolver('tag:yaml.org,2002:bool', re.compile(r'^(?:true|false)$', re.I), 'tTfF')
 
 
-@dataclass(frozen=True)
-class SourceConfig:
-    adapter: SourceAdapter
-    poll_interval_ms: int
-    originals_limit_bytes: int = DEFAULT_ORIGINALS_LIMIT_BYTES
-    removal_batch_percent: int = 20
-    archive_limit_percent: int = 50
-
+class Quota:
     @property
     def batch_bytes(self) -> int:
         return (self.originals_limit_bytes * self.removal_batch_percent + 99) // 100
@@ -46,6 +41,29 @@ class SourceConfig:
     @property
     def archive_limit_bytes(self) -> int:
         return self.originals_limit_bytes * self.archive_limit_percent // 100
+
+
+@dataclass(frozen=True)
+class SourceConfig(Quota):
+    adapter: SourceAdapter
+    poll_interval_ms: int
+    originals_limit_bytes: int = DEFAULT_ORIGINALS_LIMIT_BYTES
+    removal_batch_percent: int = 20
+    archive_limit_percent: int = 50
+
+
+@dataclass(frozen=True)
+class ManualConfig(Quota):
+    poll_interval_ms: int
+    originals_limit_bytes: int
+    removal_batch_percent: int
+    archive_limit_percent: int
+
+
+@dataclass(frozen=True)
+class TelegramConfig:
+    token: str
+    owner_user_id: int
 
 
 @dataclass(frozen=True)
@@ -62,6 +80,13 @@ class Config:
     download_timeout_s: float = 180
     protect_relevant: bool = False
     log_level: str = 'INFO'
+    manual_threads: ManualConfig | None = None
+    manual_adapters: dict[str, SourceAdapter] | None = None
+    telegram: TelegramConfig | None = None
+
+    @property
+    def retention_policies(self):
+        return {**self.sources, MANUAL_SOURCE_ID: self.manual_threads} if self.manual_threads else self.sources
 
 
 def protect_relevant(settings: dict) -> bool:
@@ -92,15 +117,39 @@ def _duration(value: object, name: str) -> int:
 
 
 def read_config(path: Path, http: HttpClient) -> Config:
-    data = yaml.load(path.read_text(encoding='utf-8-sig'), Loader=ConfigLoader)
+    return parse_config(path.read_text(encoding='utf-8-sig'), http)
+
+
+def _quota(options, prefix):
+    return (
+        _integer(options.get('originals_limit_mib', 1024), f'{prefix}.originals_limit_mib', 1, 1_048_576) * _MIB,
+        _integer(options.get('removal_batch_percent', 20), f'{prefix}.removal_batch_percent', 1, 100),
+        _integer(options.get('archive_limit_percent', 50), f'{prefix}.archive_limit_percent', 0, 100),
+    )
+
+
+def parse_config(content: str, http: HttpClient) -> Config:
+    data = yaml.load(content, Loader=ConfigLoader)
     if not isinstance(data, dict):
         raise ValueError('config must be a mapping')
     data_dir = data.get('data_dir')
     if data_dir is not None and (not isinstance(data_dir, str) or not data_dir.strip()):
         raise ValueError('data_dir must be a non-empty path')
     entries = data.get('sources')
-    if not isinstance(entries, list) or not entries:
-        raise ValueError('sources must contain at least one source')
+    if not isinstance(entries, list):
+        raise ValueError('sources must be a list, which may be empty with manual threads')
+    settings = data.get('manual_threads', {})
+    if not isinstance(settings, dict) or settings.keys() - set(POLICY_FIELDS):
+        raise ValueError('manual_threads must contain only polling and quota settings')
+    manual = ManualConfig(_duration(settings.get('poll_interval', '2m'), 'manual_threads.poll_interval'),
+                          *_quota(settings, 'manual_threads'))
+    telegram = None
+    if 'telegram' in data:
+        bot = data['telegram']
+        token = bot.get('token') if isinstance(bot, dict) else None
+        if not isinstance(token, str) or not re.fullmatch(r'[0-9]{1,20}:[A-Za-z0-9_-]{20,100}', token):
+            raise ValueError('telegram.token must contain a BotFather token')
+        telegram = TelegramConfig(token, _integer(bot.get('owner_user_id'), 'telegram.owner_user_id', 1, 2**52 - 1))
 
     sources = {}
     scopes = {}
@@ -116,13 +165,7 @@ def read_config(path: Path, http: HttpClient) -> Config:
             raise ValueError(f'unknown adapter type for {source_id}: {source_type}')
         interval = _duration(options.get('poll_interval', '2m'), f'{source_id}.poll_interval')
         adapter = factory(dict(options, poll_interval_ms=interval), http)
-        sources[source_id] = SourceConfig(
-            adapter, interval,
-            _integer(options.get('originals_limit_mib', 1024), f'{source_id}.originals_limit_mib',
-                     1, 1_048_576) * _MIB,
-            _integer(options.get('removal_batch_percent', 20), f'{source_id}.removal_batch_percent', 1, 100),
-            _integer(options.get('archive_limit_percent', 50), f'{source_id}.archive_limit_percent', 0, 100),
-        )
+        sources[source_id] = SourceConfig(adapter, interval, *_quota(options, source_id))
         for scope_key in adapter.scopes:
             key = (adapter.namespace, scope_key)
             scopes.setdefault(key, ScopeConfig(source_id, scope_key, source_type, adapter.namespace))
@@ -138,4 +181,7 @@ def read_config(path: Path, http: HttpClient) -> Config:
         download_timeout_s=_duration(data.get('download_timeout', '3m'), 'download_timeout') / 1000,
         protect_relevant=protect_relevant(data),
         log_level=log_level(data),
+        manual_threads=manual,
+        manual_adapters={name: factory({'boards': ['b']}, http) for name, factory in _ADAPTERS.items()},
+        telegram=telegram,
     )

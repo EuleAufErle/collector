@@ -1,4 +1,4 @@
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 INITIAL_SCHEMA = """
   CREATE TABLE scan_scopes (
@@ -200,4 +200,22 @@ REVIEW_UNDO_SCHEMA = """
   INSERT INTO review_history_with_undo SELECT media_id, version, is_relevant, changed_at FROM media_review_history;
   DROP TABLE media_review_history;
   ALTER TABLE review_history_with_undo RENAME TO media_review_history;
+"""
+
+TELEGRAM_SCHEMA = """
+  CREATE TABLE manual_threads (
+    namespace TEXT NOT NULL,
+    board TEXT NOT NULL,
+    thread_id INTEGER NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('active', 'removing', 'removed', 'gone')),
+    generation INTEGER NOT NULL DEFAULT 1,
+    next_at INTEGER NOT NULL,
+    cursor_json TEXT CHECK (cursor_json IS NULL OR json_valid(cursor_json)),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    PRIMARY KEY (namespace, board, thread_id)
+  ) STRICT;
+  CREATE INDEX manual_threads_due ON manual_threads (next_at) WHERE state = 'active';
+  CREATE TABLE collector_controls (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+  CREATE TABLE source_cleanup (source_id TEXT PRIMARY KEY) STRICT;
 """
