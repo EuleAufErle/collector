@@ -45,7 +45,7 @@ class ThreadQueueTests(unittest.IsolatedAsyncioTestCase):
         self.storage = LocalStorage(self.root / "media", min_free_bytes=0)
         await self.storage.init()
         self.adapter = Fixture()
-        self.config = Config(None, {"test": SourceConfig(self.adapter, 60_000)},
+        self.config = Config({"test": SourceConfig(self.adapter, 60_000)},
                              [ScopeConfig("test", "po", "4chan", "4chan")], min_free_bytes=0)
         self.db.sync_scopes(self.config.scopes, 1)
         self.service = CollectorService(self.db, self.storage, self.config, tick_s=0.01)

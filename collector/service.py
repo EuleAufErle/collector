@@ -364,7 +364,8 @@ class CollectorService:
             """, (digest, digest)).fetchone()
             if not referenced:
                 _remove_paths([original_path(directory, {'blake3': digest,
-                                                        'storage_key': f'blake3/{digest[:2]}/{digest}'})])
+                                                        'storage_key': f'blake3/{digest[:2]}/{digest}'})],
+                              self.storage.check_current)
 
     def _commit_thread_cleanup(self, control, rows):
         key = thread_key(control)
@@ -383,7 +384,7 @@ class CollectorService:
                 paths = [original_path(directory, row)]
                 if preview.resolve() == preview:
                     paths.append(preview)
-                _remove_paths(paths)
+                _remove_paths(paths, self.storage.check_current)
                 self.db.threads.forget_media(media_id)
             self._remove_unlinked_publications(rows)
             state = 'expired' if control['state'] == 'expired_pending' else 'canceled'

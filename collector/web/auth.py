@@ -165,7 +165,7 @@ async def _read_form(request: Request) -> dict[str, str]:
 
 
 class Auth:
-    def __init__(self, login: str, key_hash: str, session_path: Path):
+    def __init__(self, login: str, key_hash: str, session_path: Path, *, cookie_scope=None, current=lambda: True):
         try:
             self._login = login.encode('utf-8')
         except (AttributeError, UnicodeEncodeError):
@@ -176,11 +176,17 @@ class Auth:
         self._key_hash = key_hash
         self._epoch = sha256(self._login + b'\0' + key_hash.encode('ascii')).digest()
         self._session_path = Path(session_path)
+        self.current = current
+        suffix = f'_{cookie_scope}' if cookie_scope else ''
+        self.session_cookie = SESSION_COOKIE + suffix
+        self.login_cookie = LOGIN_COOKIE + suffix
         self._attempts = _LoginAttempts()
         self._verifiers: set[asyncio.Task[bool]] = set()
 
     @contextmanager
     def _connection(self):
+        if not self.current():
+            raise OSError('Collector instance was replaced')
         with closing(sqlite3.connect(self._session_path, timeout=5)) as database, database:
             yield database
 
@@ -258,7 +264,7 @@ class Auth:
         return files('collector.web').joinpath('templates', 'mobile-login.html').read_text(encoding='utf-8')
 
     def _page(self, request: Request, status: int = 200, message: str = '') -> Response:
-        csrf = request.cookies.get(LOGIN_COOKIE)
+        csrf = request.cookies.get(self.login_cookie)
         refresh = not _is_token(csrf)
         if refresh:
             csrf = secrets.token_urlsafe(32)
@@ -267,7 +273,7 @@ class Auth:
                 .replace('{{owner}}', escape(self._login.decode('utf-8'), quote=True)))
         response = HTMLResponse(html, status_code=status)
         if refresh:
-            response.set_cookie(LOGIN_COOKIE, csrf, max_age=LOGIN_AGE, **COOKIE_OPTIONS)
+            response.set_cookie(self.login_cookie, csrf, max_age=LOGIN_AGE, **COOKIE_OPTIONS)
         return response
 
     async def _login_route(self, request: Request) -> Response:
@@ -282,7 +288,7 @@ class Auth:
         except (ClientDisconnect, ValueError):
             return self._page(request, 400, 'Не удалось прочитать форму входа.')
 
-        csrf = request.cookies.get(LOGIN_COOKIE)
+        csrf = request.cookies.get(self.login_cookie)
         if not _is_token(csrf) or not _is_token(form['csrf']) or not hmac.compare_digest(csrf, form['csrf']):
             return self._page(request, 403, 'Срок действия формы истёк. Повторите вход.')
 
@@ -305,21 +311,21 @@ class Auth:
             return self._page(request, 401, 'Неверный логин или ключ.')
         token = secrets.token_urlsafe(32)
         created = await asyncio.to_thread(
-            self._create_session, token, secrets.token_urlsafe(32), request.cookies.get(SESSION_COOKIE),
+            self._create_session, token, secrets.token_urlsafe(32), request.cookies.get(self.session_cookie),
         )
         if not created:
             return self._page(request, 503, 'Настройки входа изменились. Попробуйте позже.')
 
         destination = '/mobile/' if request.url.path == '/mobile/login' else '/'
         response = RedirectResponse(destination, status_code=303)
-        response.set_cookie(SESSION_COOKIE, token, max_age=SESSION_AGE, **COOKIE_OPTIONS)
-        response.delete_cookie(LOGIN_COOKIE, **COOKIE_OPTIONS)
+        response.set_cookie(self.session_cookie, token, max_age=SESSION_AGE, **COOKIE_OPTIONS)
+        response.delete_cookie(self.login_cookie, **COOKIE_OPTIONS)
         return response
 
     async def _logout_route(self, request: Request) -> Response:
-        await asyncio.to_thread(self._delete_session, request.cookies[SESSION_COOKIE])
+        await asyncio.to_thread(self._delete_session, request.cookies[self.session_cookie])
         response = Response(status_code=204)
-        response.delete_cookie(SESSION_COOKIE, **COOKIE_OPTIONS)
+        response.delete_cookie(self.session_cookie, **COOKIE_OPTIONS)
         return response
 
     def routes(self) -> list[Route]:
@@ -350,7 +356,7 @@ class Auth:
                 return
 
             request = Request(scope, receive)
-            token = request.cookies.get(SESSION_COOKIE)
+            token = request.cookies.get(self.session_cookie)
             csrf = await asyncio.to_thread(self._find_session, token) if _is_token(token) else None
             if csrf is None:
                 resource = path in {'/api', '/media'} or path.startswith(('/api/', '/media/'))

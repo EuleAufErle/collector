@@ -6,12 +6,11 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=collector
-WorkingDirectory=/opt/media-collector
+WorkingDirectory=/var/lib/media-collector
 StateDirectory=media-collector
 StateDirectoryMode=0700
 UMask=0077
-ExecStartPre=/opt/media-collector/.venv/bin/collector init --data-dir /var/lib/media-collector
-ExecStart=/opt/media-collector/.venv/bin/collector run --config /opt/media-collector/collector.yaml --data-dir /var/lib/media-collector
+ExecStart=/opt/media-collector/.venv/bin/collector run
 Restart=on-failure
 RestartSec=10s
 NoNewPrivileges=true

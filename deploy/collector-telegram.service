@@ -6,11 +6,11 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=collector
-WorkingDirectory=/opt/media-collector
+WorkingDirectory=/var/lib/media-collector
 StateDirectory=media-collector
 StateDirectoryMode=0700
 UMask=0077
-ExecStart=/opt/media-collector/.venv/bin/collector telegram run --config /var/lib/media-collector/collector.yaml --data-dir /var/lib/media-collector
+ExecStart=/opt/media-collector/.venv/bin/collector telegram run
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=true

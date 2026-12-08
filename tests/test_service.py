@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -11,6 +12,7 @@ from pathlib import Path
 from collector.cli import main
 from collector.config import Config, SourceConfig, read_config
 from collector.db import CollectorDB
+from collector.instance import Instance
 from collector.run_lock import run_lock
 from collector.service import CollectorService
 from collector.source import MediaStream, Occurrence, ScanResult, ScopeConfig, SourceError, now_ms
@@ -64,7 +66,7 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 
     @asynccontextmanager
     async def run_service(self, adapter, **overrides):
-        config = Config(None, {SCOPE.source_id: SourceConfig(adapter, MINUTE)}, [SCOPE],
+        config = Config({SCOPE.source_id: SourceConfig(adapter, MINUTE)}, [SCOPE],
                         min_free_bytes=0, **overrides)
         task = asyncio.create_task(CollectorService(self.db, self.storage, config, tick_s=0.005).run())
         try:
@@ -167,22 +169,57 @@ class ServiceTests(unittest.IsolatedAsyncioTestCase):
 class CliTests(unittest.TestCase):
     def test_init_status_and_exclusive_lock(self):
         with tempfile.TemporaryDirectory(prefix='collector-cli-') as directory:
-            args = ['--data-dir', directory]
+            root = Path(directory)
+            self.assertEqual(main(['init', str(root)]), 0)
+            config = root / 'collector.yaml'
+            self.assertEqual(read_config(config, object()).scopes, [])
+            config.write_text('sources: []\n# keep this edit\n', encoding='utf-8')
+            instance = Instance.open(root)
             for _ in range(2):
-                completed = subprocess.run([sys.executable, '-m', 'collector', 'init', *args],
-                                           text=True, capture_output=True, check=True)
-                self.assertIn('Initialized', completed.stdout)
-            lock = Path(directory) / '.run-lock.sqlite'
+                self.assertEqual(main(['init', str(root)]), 0)
+                self.assertTrue(instance.current())
+            self.assertIn('# keep this edit', config.read_text(encoding='utf-8'))
+            lock = root / 'data' / '.run-lock.sqlite'
             with run_lock(lock):
-                self.assertEqual(main(['init', *args]), 1)
-                status = subprocess.check_output([sys.executable, '-m', 'collector', 'status', *args], text=True)
-                self.assertEqual(json.loads(status)['queue']['waiting'], 0)
+                self.assertEqual(main(['init', str(root)]), 1)
+                self.assertEqual(json.loads(self._command(root, 'status').stdout)['queue']['waiting'], 0)
             with run_lock(lock):
                 pass
+
+    def _command(self, root, *args):
+        env = os.environ | {'PYTHONPATH': str(Path(__file__).resolve().parents[1])}
+        return subprocess.run([sys.executable, '-m', 'collector', *args], cwd=root, env=env,
+                              text=True, encoding='utf-8', capture_output=True, timeout=15)
+
+    def test_instances_keep_separate_queues_and_ignore_parent_configuration(self):
+        with tempfile.TemporaryDirectory(prefix='collector-instances-') as directory:
+            parent = Path(directory)
+            first, second = parent / 'first', parent / 'second'
+            for root in (first, second):
+                self.assertEqual(main(['init', str(root)]), 0)
+            a, b = Instance.open(first), Instance.open(second)
+            self.assertNotEqual(a.cookie_scope, b.cookie_scope)
+            with closing(CollectorDB(a.database)) as db:
+                db.sync_scopes([SCOPE], 1)
+                db.commit_scan(db.due_scopes(1)[0], [occurrence('only in first')], None, 60_000, 10, 1)
+            self.assertEqual(json.loads(self._command(first, 'status').stdout)['queue']['waiting'], 1)
+            self.assertEqual(json.loads(self._command(second, 'status').stdout)['queue']['waiting'], 0)
+
+            (parent / 'collector.yaml').write_text('sources: []\n', encoding='utf-8')
+            (second / 'collector.yaml').unlink()
+            for args in (('run',), ('web', 'serve'), ('web', 'check'), ('telegram', 'run')):
+                missing = self._command(second, *args)
+                self.assertEqual(missing.returncode, 1, missing.stderr)
+                self.assertIn(str(second / 'collector.yaml'), missing.stderr)
+
+            a.database.unlink()
+            self.assertEqual(main(['init', str(first)]), 0)
+            self.assertFalse(a.current())
+            self.assertTrue(b.current())
+            self.assertEqual(json.loads(self._command(first, 'status').stdout)['queue']['waiting'], 0)
 
     def test_example_uses_the_same_scope_and_defaults(self):
         example = Path(__file__).resolve().parents[1] / 'collector.example.yaml'
         config = read_config(example, object())
         self.assertEqual([scope.scope_key for scope in config.scopes], ['po', 'wg'])
         self.assertEqual(config.sources['imageboards'].poll_interval_ms, 120_000)
-        self.assertEqual(config.data_dir, './data')

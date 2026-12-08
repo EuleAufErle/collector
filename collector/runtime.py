@@ -14,13 +14,16 @@ LOG_FORMAT = '%(asctime)s %(levelname)s %(name)s %(message)s'
 
 
 @contextmanager
-def service_log(directory: Path, role: str, level: str):
+def service_log(directory: Path, role: str, level: str, *, current=lambda: True):
     root = logging.getLogger()
     previous = root.level
+    if not current():
+        raise RuntimeError(f'Collector instance was replaced: {directory.parent}')
     logs = directory / 'logs'
     logs.mkdir(mode=0o700, exist_ok=True)
     handler = RotatingFileHandler(logs / f'{role}.log', maxBytes=5 * 1024**2, backupCount=3, encoding='utf-8')
     handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    handler.addFilter(lambda _record: current())
     root.setLevel(level)
     root.addHandler(handler)
     try:
@@ -53,20 +56,25 @@ def service_lock(directory: Path, role: str) -> Path:
 
 
 @contextmanager
-def stop_channel(directory: Path, role: str):
+def stop_channel(directory: Path, role: str, *, current=lambda: True):
     active = directory / f'.{role}-active'
     request = directory / f'.{role}-stop'
     token = uuid4().hex
+    if not current():
+        raise RuntimeError(f'Collector instance was replaced: {directory.parent}')
     _write_marker(active, token)
     try:
-        yield lambda: _token(request) == token
+        yield lambda: not current() or _token(request) == token
     finally:
-        active.unlink(missing_ok=True)
-        if _token(request) == token:
-            request.unlink(missing_ok=True)
+        if current() and _token(active) == token:
+            active.unlink(missing_ok=True)
+            if _token(request) == token:
+                request.unlink(missing_ok=True)
 
 
-def request_stop(directory: Path, role: str, timeout=45):
+def request_stop(directory: Path, role: str, timeout=45, *, current=lambda: True):
+    if not current():
+        return False
     if not directory.is_dir():
         raise ValueError(f'Unknown data directory: {directory}')
     lock = service_lock(directory, role)
@@ -78,17 +86,21 @@ def request_stop(directory: Path, role: str, timeout=45):
     active = directory / f'.{role}-active'
     deadline = time.monotonic() + timeout
     token = _token(active)
-    while token is None and time.monotonic() < deadline:
+    while token is None and current() and time.monotonic() < deadline:
         try:
             with run_lock(lock):
                 return False
         except RuntimeError:
             time.sleep(0.2)
             token = _token(active)
+    if not current():
+        return False
     if token is None:
         raise RuntimeError(f'{role} holds its lock but has no active stop channel')
     _write_marker(directory / f'.{role}-stop', token)
     while time.monotonic() < deadline:
+        if not current():
+            return True
         try:
             with run_lock(lock):
                 return True

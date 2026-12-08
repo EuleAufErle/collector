@@ -85,6 +85,7 @@ class LocalStorage:
     def __init__(
         self, media_dir: str | Path, *,
         max_file_bytes: int = 100 * 1024**2, min_free_bytes: int = 128 * 1024**2,
+        current=lambda: True,
     ):
         if type(max_file_bytes) is not int or max_file_bytes < 1:
             raise ValueError("max_file_bytes must be a positive integer")
@@ -97,11 +98,17 @@ class LocalStorage:
         self.min_free_bytes = min_free_bytes
         self._reserved_bytes = 0
         self._fresh_stages = {}
+        self.current = current
+
+    def check_current(self):
+        if not self.current():
+            raise OSError('Collector data directory was replaced')
 
     async def init(self) -> None:
         await _file_io(self._init)
 
     def _init(self):
+        self.check_current()
         created = not self.media_dir.exists()
         self.media_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.staging.mkdir(exist_ok=True, mode=0o700)
@@ -116,12 +123,14 @@ class LocalStorage:
         return self.staging / temp_name
 
     def _reserve(self, additional_bytes):
+        self.check_current()
         available = shutil.disk_usage(self.media_dir).free
         if available - self._reserved_bytes - additional_bytes < self.min_free_bytes:
             raise SourceError("Media storage has reached the free-space reserve", kind="disk")
         self._reserved_bytes += additional_bytes
 
     async def free_bytes(self) -> int:
+        self.check_current()
         return (await _file_io(shutil.disk_usage, self.media_dir)).free
 
     async def stage(
@@ -174,6 +183,7 @@ class LocalStorage:
                 if close is not None:
                     await close()
 
+            self.check_current()
             await _file_io(_sync_directory, self.staging)
             digest = hasher.hexdigest()
             self._fresh_stages[temp_name] = (digest, bytes_read)
@@ -188,7 +198,7 @@ class LocalStorage:
             _raise_storage_error(error)
         finally:
             self._reserved_bytes -= remaining
-            if created and not succeeded:
+            if created and not succeeded and self.current():
                 temp_path.unlink(missing_ok=True)
 
     async def publish(self, stage: dict) -> dict:
@@ -213,6 +223,7 @@ class LocalStorage:
         }
 
     def _publish(self, temp_path, directory, digest, size, fresh):
+        self.check_current()
         destination = directory / digest
         if fresh or _matches_content(temp_path, digest, size):
             directory.mkdir(exist_ok=True, mode=0o700)
@@ -225,6 +236,7 @@ class LocalStorage:
         elif not _matches_content(destination, digest, size):
             raise SourceError("No valid copy of the staged media could be recovered")
 
+        self.check_current()
         _sync_directory(directory)
         _sync_directory(self.objects)
         temp_path.unlink(missing_ok=True)
@@ -232,7 +244,7 @@ class LocalStorage:
     async def discard(self, temp_name: str) -> None:
         temp_path = self._stage_path(temp_name)
         self._fresh_stages.pop(temp_name, None)
-        await _file_io(lambda: temp_path.unlink(missing_ok=True))
+        await _file_io(lambda: temp_path.unlink(missing_ok=True) if self.current() else None)
 
     async def cleanup(self, retained_temp_names: Iterable[str] = ()) -> None:
         retained = set(retained_temp_names)
@@ -240,6 +252,7 @@ class LocalStorage:
         self._fresh_stages = {name: item for name, item in self._fresh_stages.items() if name in retained}
 
     def _cleanup(self, retained):
+        self.check_current()
         for path in self.staging.iterdir():
             if TEMP_NAME.fullmatch(path.name) and path.name not in retained:
                 path.unlink(missing_ok=True)

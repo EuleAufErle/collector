@@ -1,0 +1,28 @@
+# Конфиг экземпляра Collector. Команды используют каталог data рядом с ним
+# в папке экземпляра. Ключ --config позволяет читать настройки из другого места.
+sources: []
+# Пример источника. Замените sources: [] на этот список и укажите свои доски.
+# sources:
+#   - id: fourchan
+#     type: 4chan
+#     boards: [po]
+#     poll_interval: 2m
+#     thread_include: []
+
+manual_threads:
+  poll_interval: 2m
+  originals_limit_mib: 1024
+  removal_batch_percent: 20
+  archive_limit_percent: 50
+
+# Для веб-интерфейса создайте хэш командой collector web hash-key.
+# web:
+#   port: 8080
+#   auth:
+#     login: owner
+#     key_hash: '<вставьте Argon2id-хэш>'
+
+# Telegram требует отдельного токена на каждый экземпляр.
+# telegram:
+#   token: '<вставьте токен BotFather>'
+#   owner_user_id: 123456789

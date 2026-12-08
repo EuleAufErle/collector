@@ -19,7 +19,7 @@ sudo systemctl list-unit-files 'collector*' 'nginx*'
 
 ## 2. Установить Collector и зависимости
 
-Примеры используют `/opt/media-collector` для кода и `/var/lib/media-collector` для данных. В существующей установке сохраните её каталог данных и отразите его в обоих unit-файлах. В командах ниже `RELEASE_DIR` должен указывать на проверенную копию релиза, включающую папку `collector/web`.
+Примеры используют `/opt/media-collector` для кода и `/var/lib/media-collector` для экземпляра. В папке экземпляра лежат `collector.yaml` и `data/`. В командах ниже `RELEASE_DIR` указывает на копию релиза, включающую папку `collector/web`.
 
 ```bash
 sudo apt-get update
@@ -28,9 +28,10 @@ getent passwd collector >/dev/null || sudo useradd --system --user-group \
   --home-dir /var/lib/media-collector --shell /usr/sbin/nologin collector
 
 APP=/opt/media-collector
-DATA=/var/lib/media-collector
+INSTANCE=/var/lib/media-collector
+DATA="$INSTANCE/data"
 sudo install -d -o root -g root -m 0755 "$APP"
-sudo install -d -o collector -g collector -m 0700 "$DATA"
+sudo install -d -o collector -g collector -m 0700 "$INSTANCE"
 sudo rsync -a --chown=root:root \
   "$RELEASE_DIR/collector" "$RELEASE_DIR/deploy" "$RELEASE_DIR/pyproject.toml" \
   "$RELEASE_DIR/README.md" "$RELEASE_DIR/collector.example.yaml" "$APP/"
@@ -39,21 +40,13 @@ sudo "$APP/.venv/bin/python" -m pip install "$APP[web]"
 sudo "$APP/.venv/bin/python" -m pip check
 ```
 
-Для новой установки создайте конфиг из `collector.example.yaml`. В действующей установке используйте существующий файл и его настройки источников.
+Для новой установки `init` создаст конфиг с пустым списком источников. Добавьте свои доски, сверяясь с `collector.example.yaml`. При обновлении сохраните действующий конфиг в `$INSTANCE/collector.yaml`. Если база `collector.sqlite` лежит прямо в `$INSTANCE` или в отдельном каталоге, сначала остановите сборщик, веб и бота и сделайте согласованную копию. Перенесите базу со всеми её файлами, оригиналами, архивами и веб-сессиями в `$DATA`. Затем выполните `init` для регистрации экземпляра и миграции схемы. Относительный путь к FFmpeg в перенесённом YAML при необходимости обновите.
 
 Если владелец указал строки для отбора тредов, внесите их в `sources[].thread_include` у соответствующего источника 4chan. Достаточно совпадения одной строки в заголовке или первом сообщении.
 
 ```bash
-# Только если collector.yaml ещё отсутствует.
-sudo install -o root -g collector -m 0640 \
-  "$APP/collector.example.yaml" "$APP/collector.yaml"
-```
-
-Для нового архива выполните инициализацию под пользователем сервиса. Для действующего архива проверьте статус, чтобы подтвердить правильный путь и права.
-
-```bash
-sudo -u collector "$APP/.venv/bin/collector" init --data-dir "$DATA"  # новый архив
-sudo -u collector "$APP/.venv/bin/collector" status --data-dir "$DATA"
+sudo -u collector "$APP/.venv/bin/collector" init "$INSTANCE"
+sudo -u collector sh -c 'cd "$1" && "$2" status' sh "$INSTANCE" "$APP/.venv/bin/collector"
 ```
 
 ## 3. Настроить вход владельца
@@ -73,21 +66,19 @@ web:
     key_hash: '$argon2id$...'
 ```
 
-Установите для файла права `root:collector` и `0640`. Проверка команды читает настройки и данные перед запуском веб-сервиса.
+Установите для файла владельца `collector:collector` и права `0600`. Команда проверки читает настройки и данные перед запуском веб-сервиса.
 
 ```bash
-sudo chown root:collector "$APP/collector.yaml"
-sudo chmod 0640 "$APP/collector.yaml"
-sudo -u collector "$APP/.venv/bin/collector" web check \
-  --config "$APP/collector.yaml" --data-dir "$DATA"
+sudo chown collector:collector "$INSTANCE/collector.yaml"
+sudo chmod 0600 "$INSTANCE/collector.yaml"
+sudo -u collector sh -c 'cd "$1" && "$2" web check' sh "$INSTANCE" "$APP/.venv/bin/collector"
 ```
 
 ## 4. Запустить сервисы на VPS
 
-Для обслуживаемой установки сравните команды, пользователя, пути и права в действующем `collector.service` с обновлённым unit-файлом. Для новой установки используйте шаблоны из репозитория. Для нестандартного пути к данным обновите `ExecStart`, `ReadOnlyPaths` и параметры каталога состояния до запуска.
+Используйте обновлённые unit-файлы с `WorkingDirectory`, указывающим на папку экземпляра. Для нестандартного расположения измените `WorkingDirectory`, `ReadOnlyPaths` в веб-сервисе и параметры доступа к каталогу состояния. Если нужен Telegram, установите зависимости `[telegram]`, настройте токен в YAML и установите `collector-telegram.service` с тем же `WorkingDirectory`.
 
 ```bash
-# Первая команда для новой установки. Для существующей сохраните её unit.
 sudo install -m 0644 "$APP/deploy/collector.service" /etc/systemd/system/collector.service
 sudo install -m 0644 "$APP/deploy/collector-web.service" /etc/systemd/system/collector-web.service
 sudo systemd-analyze verify /etc/systemd/system/collector{,-web}.service
@@ -182,4 +173,4 @@ curl -sS -I -H 'Range: bytes=0-15' "https://$COLLECTOR_IP/media/$MEDIA_ID/conten
 - При замене ключа получите новый хэш, замените `web.auth.key_hash`, выполните `web check` и перезапустите `collector-web.service`. После перезапуска прежние сессии перестают работать. Серверные сессии хранятся в `web-sessions.sqlite`, а разметка — в `collector.sqlite`.
 - Миниатюры хранятся в `web-previews/`, их можно заново построить из оригиналов. При очистке кеша остановите веб-сервис и проверьте точный путь к `web-previews`. Оригиналы остаются в `media/`. Для видео используется типовой значок, а сам файл воспроизводится в просмотрщике.
 - Для закрытия публичного доступа остановите и отключите `collector-web.service`, выведите из активной конфигурации два файла Nginx Collector и после `nginx -t` перезагрузите конфигурацию. Отключите отдельный таймер Collector, если адрес выводится из эксплуатации. Сборщик может продолжать работу отдельно.
-- При обновлении со схемы 1 остановите оба сервиса и сделайте согласованную копию базы и каталога данных. Выполните `collector init --data-dir "$DATA"` перед `collector web check`. Для отката к пакету со схемой 1 потребуется копия архива до миграции. Отдельно учтите изменения, сделанные после копирования.
+- Перед обновлением схемы остановите все запущенные сервисы экземпляра и сохраните согласованную копию его папки. Выполните `collector init "$INSTANCE"` перед `collector web check`. Для отката потребуется копия архива до миграции.

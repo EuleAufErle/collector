@@ -18,6 +18,7 @@ except ImportError as error:
 from blake3 import blake3
 
 from collector.db import CollectorDB
+from collector.source import ScopeConfig
 from collector.web.catalog import Catalog
 
 
@@ -136,6 +137,10 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post(f"/api/media/{active}/restore")).status_code, 409)
 
     async def test_thread_status_and_actions_are_scoped_to_board(self):
+        po = ScopeConfig("demo", "po", "4chan", "4chan")
+        wg = ScopeConfig("demo", "wg", "4chan", "4chan")
+        with closing(CollectorDB(self.database)) as db:
+            db.sync_scopes([po, wg], 1)
         first, _ = self._media(b"queued one", board="po")
         second, _ = self._media(b"queued two", board="wg")
         with closing(sqlite3.connect(self.database)) as db, db:
@@ -150,6 +155,14 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.post("/api/threads/2ch/po/42", json={"action": "purge"})).status_code, 409)
         self.assertEqual((await self.client.post("/api/threads/4chan/po/42", json={"action": "resume"})).json(),
                          {"state": "active"})
+        with closing(CollectorDB(self.database)) as db:
+            db.sync_scopes([wg], 2)
+            job, = db.get_pending(2, ["demo"], 10)
+            self.assertEqual(job["board"], "wg")
+        status = (await self.client.get("/api/status")).json()
+        self.assertEqual([scope["scopeKey"] for scope in status["scopes"]], ["wg"])
+        self.assertEqual([item["board"] for item in status["threads"]], ["wg"])
+        self.assertEqual(status["parked"], 1)
 
     async def test_video_preview_follows_video_decoder_and_reuses_cache(self):
         media_id, _ = self._media(b"\x1a\x45\xdf\xa3\x42\x82\x84webm", media_type="video/webm")

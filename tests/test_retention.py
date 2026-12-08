@@ -40,7 +40,7 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         await self.storage.init()
 
     def config(self, *, protect=False, archive_percent=50):
-        return Config(None, {"demo": SourceConfig(Adapter(), 60_000, 4096, 20, archive_percent)},
+        return Config({"demo": SourceConfig(Adapter(), 60_000, 4096, 20, archive_percent)},
                       [ScopeConfig("demo", "board", "fixture", "fixture")],
                       protect_relevant=protect, min_free_bytes=0)
 

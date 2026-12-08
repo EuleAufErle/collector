@@ -1,3 +1,4 @@
+from .config import MANUAL_SOURCE_ID
 from .source import now_ms
 
 
@@ -8,6 +9,11 @@ THREAD_FIELDS = """json_extract(o.metadata_json, '$.board') AS board,
     json_extract(o.metadata_json, '$.thread') AS thread_id"""
 THREAD_KEY = """o.namespace = ? AND json_extract(o.metadata_json, '$.board') = ?
     AND json_extract(o.metadata_json, '$.thread') = ?"""
+SOURCE_ENABLED = f"""(o.source_id = '{MANUAL_SOURCE_ID}' OR EXISTS (
+    SELECT 1 FROM scan_scopes AS s WHERE s.source_id = o.source_id AND s.enabled = 1
+      AND (o.source_type NOT IN ('4chan', '2ch') OR json_type(o.metadata_json, '$.board') IS NOT 'text' OR
+           s.scope_key = json_extract(o.metadata_json, '$.board'))
+))"""
 CHECK_INTERVAL_MS = 5 * 60 * 1000
 
 
@@ -106,7 +112,7 @@ class ThreadQueue:
                 SELECT DISTINCT o.namespace, {THREAD_FIELDS}
                 FROM download_jobs j JOIN media_occurrences o ON o.id = j.occurrence_id
                 WHERE j.state IN ('waiting', 'downloading', 'staged')
-                    AND o.source_type IN ('4chan', '2ch')
+                    AND o.source_type IN ('4chan', '2ch') AND {SOURCE_ENABLED}
                 UNION
                 SELECT namespace, board, thread_id FROM thread_controls
                 WHERE state IN ('paused', 'canceling', 'purging', 'expired_pending')

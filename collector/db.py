@@ -9,7 +9,7 @@ from .schema import (
     INITIAL_SCHEMA, RESTORATION_SCHEMA, RETENTION_SCHEMA, REVIEW_UNDO_SCHEMA,
     SCHEMA_VERSION, TELEGRAM_SCHEMA, THREAD_QUEUE_SCHEMA,
 )
-from .thread_queue import THREAD_FIELDS, THREAD_JOIN, ThreadQueue
+from .thread_queue import SOURCE_ENABLED, THREAD_FIELDS, THREAD_JOIN, ThreadQueue
 
 
 JOB_COLUMNS = """
@@ -18,9 +18,6 @@ JOB_COLUMNS = """
     o.expected_size AS size, o.expected_media_type AS media_type, {thread_fields}
 """.format(thread_fields=THREAD_FIELDS)
 
-SOURCE_ENABLED = f"""(o.source_id = '{MANUAL_SOURCE_ID}' OR EXISTS (
-    SELECT 1 FROM scan_scopes AS s WHERE s.source_id = o.source_id AND s.enabled = 1
-))"""
 MANUAL_DOWNLOAD_ENABLED = f"""(o.source_id <> '{MANUAL_SOURCE_ID}' OR EXISTS (
     SELECT 1 FROM manual_threads m WHERE m.namespace = o.namespace
         AND m.board = json_extract(o.metadata_json, '$.board')
@@ -67,9 +64,11 @@ def _job_from_row(row):
 
 
 class CollectorDB:
-    def __init__(self, path, readonly=False):
-        location = Path(path).resolve().as_uri() + "?mode=ro" if readonly else path
-        self._db = sqlite3.connect(location, timeout=5, isolation_level=None, uri=readonly)
+    def __init__(self, path, readonly=False, *, existing=False):
+        uri = readonly or existing
+        mode = "ro" if readonly else "rw"
+        location = f"{Path(path).absolute().as_uri()}?mode={mode}" if uri else path
+        self._db = sqlite3.connect(location, timeout=5, isolation_level=None, uri=uri)
         self._db.row_factory = sqlite3.Row
         self.threads = ThreadQueue(self._db)
         self.manual = ManualQueue(self._db)
@@ -188,7 +187,7 @@ class CollectorDB:
                 AND t.state IS NULL
                 AND {MANUAL_DOWNLOAD_ENABLED}
                 AND {SOURCE_NOT_REMOVED}
-                AND (j.state <> 'waiting' OR {SOURCE_ENABLED})
+                AND {SOURCE_ENABLED}
                 AND o.source_id NOT IN (SELECT value FROM json_each(?))
                 AND (? IS NULL OR (o.source_id = ?) = ?)
         """, (_json(tuple(paused_sources)), manual, MANUAL_SOURCE_ID, manual)).fetchone()[0]
@@ -238,9 +237,9 @@ class CollectorDB:
                 FROM media_occurrences AS o JOIN download_jobs AS j ON j.occurrence_id = o.id
                 WHERE o.namespace = ? AND o.external_key = ?
             """, (namespace, occurrence.external_key)).fetchone()
-            rebind = prior and not prior["active"] and prior["state"] in ("waiting", "failed", "unavailable")
+            rebind = prior and not prior["active"] and prior["state"] in ("waiting", "staged", "failed", "unavailable")
             promote = prior and not ordinary and prior["state"] == "waiting" and prior["source_id"] != source_id
-            needs_slot = not prior or promote or (rebind and prior["state"] == "waiting")
+            needs_slot = not prior or promote or (rebind and prior["state"] in ("waiting", "staged"))
             if needs_slot and available <= 0 and state != "paused":
                 return False, index
             owner = source_id if not prior or rebind or promote else prior["source_id"]
@@ -340,7 +339,7 @@ class CollectorDB:
             JOIN media_occurrences AS o ON o.id = j.occurrence_id
             LEFT JOIN thread_controls t ON {THREAD_JOIN}
             WHERE j.state = 'staged'
-                AND (? OR (t.state IS NULL AND {MANUAL_DOWNLOAD_ENABLED} AND {SOURCE_NOT_REMOVED}))
+                AND (? OR (t.state IS NULL AND {SOURCE_ENABLED} AND {MANUAL_DOWNLOAD_ENABLED} AND {SOURCE_NOT_REMOVED}))
             ORDER BY j.id
         """, (include_blocked,))
         return [_job_from_row(row) for row in rows]
@@ -379,9 +378,11 @@ class CollectorDB:
         """, (state, error, next_at, int(increment), job_id))
 
     def retry(self, job_id, now):
-        result = self._db.execute("""
+        result = self._db.execute(f"""
             UPDATE download_jobs SET state = 'waiting', next_at = ?, queued_at = ?, attempts = 0, last_error = NULL
             WHERE id = ? AND state IN ('failed', 'unavailable')
+              AND EXISTS (SELECT 1 FROM media_occurrences o WHERE o.id = download_jobs.occurrence_id
+                  AND {SOURCE_ENABLED} AND {MANUAL_DOWNLOAD_ENABLED} AND {SOURCE_NOT_REMOVED})
         """, (now, now, job_id))
         return result.rowcount > 0
 
@@ -396,10 +397,15 @@ class CollectorDB:
             FROM scan_scopes ORDER BY source_id, scope_key
         """, (now,))
         queue = dict.fromkeys(("waiting", "downloading", "staged", "done", "failed", "unavailable"), 0)
-        queue.update(self._db.execute("SELECT state, count(*) FROM download_jobs GROUP BY state"))
+        queue.update(self._db.execute(f"""
+            SELECT j.state, count(*)
+            FROM download_jobs j JOIN media_occurrences o ON o.id = j.occurrence_id
+            WHERE j.state NOT IN ('waiting', 'downloading', 'staged') OR {SOURCE_ENABLED}
+            GROUP BY j.state
+        """))
         oldest_pending_at, parked = self._db.execute(f"""
-            SELECT min(j.queued_at) FILTER (WHERE j.state <> 'waiting' OR {SOURCE_ENABLED}),
-                count(*) FILTER (WHERE j.state = 'waiting' AND NOT {SOURCE_ENABLED})
+            SELECT min(j.queued_at) FILTER (WHERE {SOURCE_ENABLED}),
+                count(*) FILTER (WHERE NOT {SOURCE_ENABLED})
             FROM download_jobs AS j JOIN media_occurrences AS o ON o.id = j.occurrence_id
             WHERE j.state IN ('waiting', 'downloading', 'staged')
         """).fetchone()

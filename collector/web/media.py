@@ -88,15 +88,16 @@ def _regular_file(path):
 
 
 class MediaFiles:
-    def __init__(self, data_dir: Path, ffmpeg_path: Path | None = None):
+    def __init__(self, data_dir: Path, ffmpeg_path: Path | None = None, *, current=lambda: True):
         self.media_dir = data_dir / "media"
         self.preview_dir = data_dir / "web-previews" / "v1"
         self._preview_lock = Lock()
         self._video_preview_lock = Lock()
         self.ffmpeg_path = ffmpeg_path
+        self.current = current
 
     def _original(self, media):
-        if media is None or media["retention_state"] != "original":
+        if not self.current() or media is None or media["retention_state"] != "original":
             return None
         digest = media["blake3"]
         if not isinstance(digest, str) or not BLAKE3_HASH.fullmatch(digest):
@@ -157,6 +158,8 @@ class MediaFiles:
                         with NamedTemporaryFile(dir=parent, suffix=".part", delete=False) as stream:
                             temporary = Path(stream.name)
                             thumbnail.save(stream, "WEBP", quality=82, method=2)
+            if not self.current():
+                return None
             os.replace(temporary, cache_path)
             if not source_path.is_file():
                 cache_path.unlink(missing_ok=True)
@@ -165,7 +168,7 @@ class MediaFiles:
         except (OSError, ValueError, SyntaxError, RuntimeError, Image.DecompressionBombError):
             return None
         finally:
-            if temporary is not None:
+            if temporary is not None and self.current():
                 temporary.unlink(missing_ok=True)
 
     def _generate_video(self, source, cache_path, format_name):
@@ -189,7 +192,7 @@ class MediaFiles:
                 ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8,
                     creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
                 if result.returncode == 0 and self._cached(temporary) is not None:
-                    if not source.is_file():
+                    if not self.current() or not source.is_file():
                         return None
                     os.replace(temporary, cache_path)
                     if not source.is_file():
@@ -200,7 +203,7 @@ class MediaFiles:
         except (OSError, RuntimeError, subprocess.SubprocessError) as error:
             log.warning("video_preview_failed format=%s reason=%s", format_name, type(error).__name__)
         finally:
-            if temporary is not None:
+            if temporary is not None and self.current():
                 temporary.unlink(missing_ok=True)
         return None
 

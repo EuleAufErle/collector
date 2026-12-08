@@ -9,7 +9,7 @@ from pathlib import Path
 import yaml
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import FileResponse, HTMLResponse, RedirectResponse
+from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse
 from starlette.routing import Route
 
 from ..config import ConfigLoader, log_level, protect_relevant
@@ -36,9 +36,10 @@ class WebSettings:
     protect_relevant: bool = False
     log_level: str = 'INFO'
     ffmpeg_path: Path | None = None
+    port: int = 8080
 
 
-def read_web_settings(config_path: Path, data_override: Path | None = None) -> WebSettings:
+def read_web_settings(config_path: Path, directory: Path) -> WebSettings:
     config = yaml.load(config_path.read_text(encoding='utf-8-sig'), Loader=ConfigLoader)
     if not isinstance(config, dict):
         raise ValueError('config must be a mapping')
@@ -54,11 +55,9 @@ def read_web_settings(config_path: Path, data_override: Path | None = None) -> W
     if not isinstance(key_hash, str) or not key_hash.startswith('$argon2id$'):
         raise ValueError('web.auth.key_hash must be an Argon2id hash from collector web hash-key')
 
-    if data_override is None:
-        data_dir = config.get('data_dir')
-        if not isinstance(data_dir, str) or not data_dir.strip():
-            raise ValueError('set data_dir in the config or specify --data-dir DIRECTORY')
-        data_override = config_path.resolve().parent / data_dir
+    port = web.get('port', 8080)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError('web.port must be an integer from 1 to 65535')
     ffmpeg = web.get('ffmpeg_path')
     if ffmpeg is not None:
         if not isinstance(ffmpeg, str) or not ffmpeg.strip():
@@ -66,10 +65,10 @@ def read_web_settings(config_path: Path, data_override: Path | None = None) -> W
         ffmpeg = (config_path.resolve().parent / ffmpeg).resolve()
         if not ffmpeg.is_file():
             raise ValueError(f'FFmpeg executable not found: {ffmpeg}')
-    return WebSettings(data_override.resolve(), login, key_hash, protect_relevant(config), log_level(config), ffmpeg)
+    return WebSettings(directory, login, key_hash, protect_relevant(config), log_level(config), ffmpeg, port)
 
 
-def create_app(settings: WebSettings, *, initialize_sessions: bool = True):
+def create_app(settings: WebSettings, *, initialize_sessions: bool = True, instance=None):
     database = settings.data_dir / 'collector.sqlite'
     if not database.is_file() or not (settings.data_dir / 'media').is_dir():
         raise ValueError(f'initialize the Collector data directory first: {settings.data_dir}')
@@ -79,10 +78,12 @@ def create_app(settings: WebSettings, *, initialize_sessions: bool = True):
 
     shell = (_WEB / 'templates' / 'shell.html').read_text(encoding='utf-8')
     mobile_shell = (_WEB / 'templates' / 'mobile.html').read_text(encoding='utf-8')
-    auth = Auth(settings.login, settings.key_hash, settings.data_dir / 'web-sessions.sqlite')
+    current = instance.current if instance else lambda: True
+    auth = Auth(settings.login, settings.key_hash, settings.data_dir / 'web-sessions.sqlite',
+                cookie_scope=instance.cookie_scope if instance else None, current=current)
     if initialize_sessions:
         auth.initialize()
-    catalog = Catalog(settings.data_dir, settings.protect_relevant, settings.ffmpeg_path)
+    catalog = Catalog(settings.data_dir, settings.protect_relevant, settings.ffmpeg_path, current=current)
 
     async def home(request: Request):
         return HTMLResponse(shell.replace('{{csrf}}', html.escape(request.state.csrf_token, quote=True)))
@@ -108,6 +109,8 @@ def create_app(settings: WebSettings, *, initialize_sessions: bool = True):
     async def logged(scope, receive, send):
         if scope['type'] != 'http':
             return await app(scope, receive, send)
+        if not current():
+            return await PlainTextResponse('Collector instance was replaced', status_code=503)(scope, receive, send)
         started = monotonic()
         status = 500
 

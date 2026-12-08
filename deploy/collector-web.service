@@ -5,18 +5,18 @@ After=network.target collector.service
 [Service]
 Type=simple
 User=collector
-WorkingDirectory=/opt/media-collector
+WorkingDirectory=/var/lib/media-collector
 StateDirectory=media-collector
 StateDirectoryMode=0700
 UMask=0077
-ExecStart=/opt/media-collector/.venv/bin/collector web serve --config /opt/media-collector/collector.yaml --data-dir /var/lib/media-collector
+ExecStart=/opt/media-collector/.venv/bin/collector web serve
 Restart=on-failure
 RestartSec=5s
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
-ReadOnlyPaths=/var/lib/media-collector/media
+ReadOnlyPaths=/var/lib/media-collector/data/media
 
 [Install]
 WantedBy=multi-user.target

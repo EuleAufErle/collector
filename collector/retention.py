@@ -38,7 +38,8 @@ def original_path(directory: Path, media) -> Path:
     return path
 
 
-def _write_archive(directory, archive_id, items, min_free_bytes):
+def _write_archive(directory, archive_id, items, min_free_bytes, check=lambda: None):
+    check()
     path = archive_path(directory, archive_id)
     temporary = path.with_suffix('.part')
     if temporary.resolve() != temporary:
@@ -64,19 +65,22 @@ def _write_archive(directory, archive_id, items, min_free_bytes):
                     size += len(chunk)
                 if size != item['size'] or digest.hexdigest() != item['blake3']:
                     raise OSError(f'Archive verification failed for media {item["id"]}')
+    check()
     os.replace(temporary, path)
     _sync_directory(path.parent)
     return path.stat().st_size
 
 
-def _remove_paths(paths):
+def _remove_paths(paths, check=lambda: None):
     for path in paths:
+        check()
         path.unlink(missing_ok=True)
         if path.parent.is_dir():
             _sync_directory(path.parent)
 
 
-def _restore_original(directory, media, min_free_bytes):
+def _restore_original(directory, media, min_free_bytes, check=lambda: None, current=lambda: True):
+    check()
     path = original_path(directory, media)
     digest = media['blake3']
     expected_size = media['size']
@@ -99,10 +103,12 @@ def _restore_original(directory, media, min_free_bytes):
                 os.fsync(output.fileno())
         if not _matches_content(temporary, digest, expected_size):
             raise OSError('Restored media hash does not match')
+        check()
         os.replace(temporary, path)
         _sync_directory(path.parent)
     finally:
-        temporary.unlink(missing_ok=True)
+        if current():
+            temporary.unlink(missing_ok=True)
 
 
 def usage_rows(connection):
@@ -121,6 +127,7 @@ def usage_rows(connection):
 
 class Retention:
     def __init__(self, db, storage, config):
+        self.storage = storage
         self.db = db
         self.connection = db._db
         self.directory = storage.media_dir.parent
@@ -176,7 +183,7 @@ class Retention:
     async def _discard(self, archive_id):
         path = archive_path(self.directory, archive_id)
         temporary = path.with_suffix('.part')
-        await _file_io(_remove_paths, (temporary, path))
+        await _file_io(_remove_paths, (temporary, path), self.storage.check_current)
         with self.db._transaction():
             self.connection.execute('UPDATE media SET archive_id = NULL WHERE archive_id = ?', (archive_id,))
             self.connection.execute('DELETE FROM retention_archives WHERE id = ?', (archive_id,))
@@ -185,7 +192,8 @@ class Retention:
         if not archive_path(self.directory, archive_id).is_file():
             raise OSError(f'Verified archive {archive_id} is missing')
         media = self._members(archive_id)
-        await _file_io(_remove_paths, tuple(original_path(self.directory, item) for item in media))
+        await _file_io(_remove_paths, tuple(original_path(self.directory, item) for item in media),
+                       self.storage.check_current)
         self.connection.execute('UPDATE retention_archives SET cleaned = 1 WHERE id = ?', (archive_id,))
 
     def _eligible(self, source_id):
@@ -220,7 +228,8 @@ class Retention:
             self.connection.executemany('UPDATE media SET archive_id = ? WHERE id = ?',
                                         ((archive_id, item['id']) for item in items))
         try:
-            size = await _file_io(_write_archive, self.directory, archive_id, items, self.config.min_free_bytes)
+            size = await _file_io(_write_archive, self.directory, archive_id, items, self.config.min_free_bytes,
+                                  self.storage.check_current)
         except (OSError, EOFError, RuntimeError, ValueError, zipfile.BadZipFile):
             await self._discard(archive_id)
             raise
@@ -265,7 +274,7 @@ class Retention:
                     preview = self.directory / 'web-previews' / 'v1' / digest[:2] / f'{digest}.webp'
                     if preview.resolve() == preview and preview.exists():
                         preview_paths.append(preview)
-            _remove_paths((*preview_paths, path))
+            _remove_paths((*preview_paths, path), self.storage.check_current)
             self.connection.execute("""
                 UPDATE media SET archive_id = NULL, retention_state = 'deleted', retention_changed_at = ?
                 WHERE archive_id = ?
@@ -309,7 +318,8 @@ class Retention:
                 error = 'originals_quota'
             else:
                 try:
-                    await _file_io(_restore_original, self.directory, media, self.config.min_free_bytes)
+                    await _file_io(_restore_original, self.directory, media, self.config.min_free_bytes,
+                                   self.storage.check_current, self.storage.current)
                 except (OSError, KeyError, RuntimeError, zipfile.BadZipFile) as exc:
                     error = 'restore_io'
                     log.warning('media_restore_io_error media=%s archive=%s error=%s', media_id, archive_id, exc)

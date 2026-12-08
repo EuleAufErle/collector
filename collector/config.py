@@ -68,7 +68,6 @@ class TelegramConfig:
 
 @dataclass(frozen=True)
 class Config:
-    data_dir: str | None
     sources: dict[str, SourceConfig]
     scopes: list[ScopeConfig]
     download_concurrency: int = 2
@@ -132,9 +131,6 @@ def parse_config(content: str, http: HttpClient) -> Config:
     data = yaml.load(content, Loader=ConfigLoader)
     if not isinstance(data, dict):
         raise ValueError('config must be a mapping')
-    data_dir = data.get('data_dir')
-    if data_dir is not None and (not isinstance(data_dir, str) or not data_dir.strip()):
-        raise ValueError('data_dir must be a non-empty path')
     entries = data.get('sources')
     if not isinstance(entries, list):
         raise ValueError('sources must be a list, which may be empty with manual threads')
@@ -171,7 +167,7 @@ def parse_config(content: str, http: HttpClient) -> Config:
             scopes.setdefault(key, ScopeConfig(source_id, scope_key, source_type, adapter.namespace))
 
     return Config(
-        data_dir, sources, list(scopes.values()),
+        sources, list(scopes.values()),
         download_concurrency=_integer(data.get('download_concurrency', 2), 'download_concurrency', 1, 16),
         queue_limit=_integer(data.get('queue_limit', 1000), 'queue_limit', 1, 100_000),
         max_file_bytes=_integer(data.get('max_file_mib', 64), 'max_file_mib', 1, 1_048_576) * _MIB,

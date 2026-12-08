@@ -17,9 +17,10 @@ POLICY_DEFAULTS = {
 
 
 class BotConfig:
-    def __init__(self, path, db):
+    def __init__(self, path, db, *, current=lambda: True):
         self.path = path
         self.db = db
+        self.current = current
 
     def read(self):
         raw = self.path.read_bytes()
@@ -58,6 +59,8 @@ class BotConfig:
                 source[name] = chosen
 
     def save(self, revision, action, target=None, value=None):
+        if not self.current():
+            raise ValueError('Экземпляр Collector был заменён.')
         try:
             from ruamel.yaml import YAML
         except ImportError as error:
@@ -103,7 +106,7 @@ class BotConfig:
             output_file.flush()
             os.fsync(output_file.fileno())
         try:
-            if sha256(self.path.read_bytes()).hexdigest() != revision:
+            if not self.current() or sha256(self.path.read_bytes()).hexdigest() != revision:
                 raise ValueError('Конфиг изменился. Откройте настройки снова.')
             temporary.replace(self.path)
         finally:

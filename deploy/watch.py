@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import gettempdir
 from uuid import uuid4
 
+from collector.instance import Instance, config_path
 from collector.run_lock import run_lock
 from collector.runtime import LOG_FORMAT, request_stop, service_log
 
@@ -27,20 +28,15 @@ import sys
 from pathlib import Path
 from collector.config import read_config
 
-role, config_arg, override = sys.argv[1:]
+role, config_arg = sys.argv[1:]
 config_path = Path(config_arg)
-override = Path(override) if override else None
+from collector.instance import Instance
+directory = Instance.open(Path.cwd()).directory
 if role == 'web':
     from collector.web.app import read_web_settings
-    directory = read_web_settings(config_path, override).data_dir
+    read_web_settings(config_path, directory)
 else:
-    config = read_config(config_path, object())
-    directory = override or (config_path.parent / config.data_dir if config.data_dir else None)
-    if directory is None:
-        raise ValueError('Set data_dir in the configuration or pass --data-dir')
-    directory = directory.resolve()
-if not (directory / 'collector.sqlite').is_file():
-    raise ValueError(f'Initialize the data directory first: {directory}')
+    read_config(config_path, object())
 print(json.dumps(str(directory)))
 """
 
@@ -69,8 +65,8 @@ def validate(args, files):
         if path.suffix == ".py":
             compile(path.read_bytes(), str(path), "exec")
     checked = subprocess.run(
-        [*source_python(), "-c", _CHECK_CONFIG, args.role, str(args.config), str(args.data_dir or "")],
-        cwd=PROJECT, capture_output=True, text=True, encoding="utf-8", timeout=10, creationflags=FLAGS,
+        [*source_python(), "-c", _CHECK_CONFIG, args.role, str(args.config)],
+        cwd=args.root, capture_output=True, text=True, encoding="utf-8", timeout=10, creationflags=FLAGS,
     )
     if checked.returncode:
         detail = checked.stderr.strip().splitlines()
@@ -78,35 +74,34 @@ def validate(args, files):
     return Path(json.loads(checked.stdout))
 
 
-def start(args, directory):
-    command = [*source_python(), "-m", "collector", *ROLES[args.role],
-               "--config", str(args.config), "--data-dir", str(directory)]
+def start(args):
+    command = [*source_python(), "-m", "collector", *ROLES[args.role], "--config", str(args.config)]
     if args.role == "web" and args.port is not None:
         command.extend(["--port", str(args.port)])
     output = subprocess.DEVNULL if GUI else None
-    child = subprocess.Popen(command, cwd=PROJECT, creationflags=FLAGS, stdout=output, stderr=output)
+    child = subprocess.Popen(command, cwd=args.root, creationflags=FLAGS, stdout=output, stderr=output)
     log.info("watch_started role=%s pid=%s python=%s", args.role, child.pid, PYTHON)
     return child
 
 
-def stop(child, directory, role):
+def stop(child, instance, role):
     if child.poll() is None:
-        if not request_stop(directory, role):
+        if not request_stop(instance.directory, role, current=instance.current):
             child.terminate()
         child.wait(timeout=15)
 
 
 def watch(args):
+    instance = Instance.open(args.root)
     observed = snapshot(args.config)
-    directory = validate(args, observed)
-    initial_dir = directory
-    with (run_lock(initial_dir / f".watch-{args.role}.sqlite"),
-          service_log(initial_dir, f"watch-{args.role}", "INFO")):
-        child = start(args, directory)
+    validate(args, observed)
+    with (run_lock(instance.directory / f".watch-{args.role}.sqlite"),
+          service_log(instance.directory, f"watch-{args.role}", "INFO", current=instance.current)):
+        child = start(args)
         pending_at = None
         failed_pid = None
         try:
-            while True:
+            while instance.current():
                 status = child.poll()
                 if status == 0:
                     log.info("watch_stopped role=%s", args.role)
@@ -127,34 +122,32 @@ def watch(args):
                     continue
                 pending_at = None
                 try:
-                    new_directory = validate(args, observed)
+                    validate(args, observed)
                 except (OSError, SyntaxError, ValueError, subprocess.SubprocessError) as error:
                     log.warning("watch_reload_skipped role=%s error=%s", args.role, error)
                     continue
                 if child.poll() == 0:
                     return
-                stop(child, directory, args.role)
-                directory = new_directory
+                stop(child, instance, args.role)
+                instance.check()
                 log.info("watch_reloading role=%s", args.role)
-                child = start(args, directory)
+                child = start(args)
         finally:
-            stop(child, directory, args.role)
+            stop(child, instance, args.role)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("role", choices=ROLES)
-    parser.add_argument("--config", type=Path, default=PROJECT / "collector.yaml")
-    parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--config", type=Path, help="settings file (default: collector.yaml in the current directory)")
     parser.add_argument("--port", type=int)
     args = parser.parse_args()
-    args.config = args.config.resolve()
-    if args.data_dir is not None:
-        args.data_dir = args.data_dir.resolve()
+    args.root = Path.cwd()
     if args.port is not None and (args.role != "web" or not 1 <= args.port <= 65535):
         parser.error("--port accepts 1..65535 for the web role")
     logging.basicConfig(format=LOG_FORMAT, level=logging.INFO)
     try:
+        args.config = config_path(args.root, args.config)
         watch(args)
     except KeyboardInterrupt:
         pass

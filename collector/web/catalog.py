@@ -175,10 +175,12 @@ def _write_review(conn, media_id, version, value, now):
 
 
 class Catalog:
-    def __init__(self, data_dir: Path, protect_relevant: bool = False, ffmpeg_path: Path | None = None):
+    def __init__(self, data_dir: Path, protect_relevant: bool = False, ffmpeg_path: Path | None = None,
+                 *, current=lambda: True):
         self.data_dir = Path(data_dir).resolve()
         self.db_path = self.data_dir / "collector.sqlite"
-        self.files = MediaFiles(self.data_dir, ffmpeg_path)
+        self.current = current
+        self.files = MediaFiles(self.data_dir, ffmpeg_path, current=current)
         self.protect_relevant = protect_relevant
 
     def routes(self):
@@ -200,6 +202,8 @@ class Catalog:
 
     @contextmanager
     def _connect(self, *, writable=False, snapshot=False):
+        if not self.current():
+            raise OSError('Collector instance was replaced')
         mode = "rw" if writable else "ro"
         path = f"{self.db_path.as_uri()}?mode={mode}"
         with closing(sqlite3.connect(path, timeout=5, isolation_level=None, uri=True)) as connection:
@@ -488,9 +492,12 @@ class Catalog:
             return _error("Unable to build export", 503)
 
     def status(self, _request):
+        if not self.current():
+            return _error('Collector instance was replaced', 503)
         with closing(CollectorDB(self.db_path, readonly=True)) as db:
             status = db.status(now_ms())
             status["threads"] = db.threads.list()
+        status["scopes"] = [scope for scope in status["scopes"] if scope["enabled"]]
         try:
             status["freeBytes"] = shutil.disk_usage(self.files.media_dir).free
         except OSError:

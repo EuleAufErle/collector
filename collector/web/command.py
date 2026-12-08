@@ -1,5 +1,7 @@
 import getpass
 import logging
+import os
+import socket
 import sys
 import warnings
 
@@ -36,38 +38,53 @@ def _read_key(from_stdin: bool) -> str:
     return key
 
 
-def run_web_command(args):
+def run_web_command(args, config_path=None, instance=None):
     if args.web_command == 'hash-key':
         print(hash_key(_read_key(args.stdin)))
         return
 
-    settings = read_web_settings(args.config, args.data_dir)
+    instance.check()
+    settings = read_web_settings(config_path, instance.directory)
     if args.web_command == 'check':
-        create_app(settings, initialize_sessions=False)
+        create_app(settings, initialize_sessions=False, instance=instance)
         print(f'Web configuration OK: {settings.data_dir}')
         return
 
-    if not 1 <= args.port <= 65535:
+    port = args.port if args.port is not None else settings.port
+    if not 1 <= port <= 65535:
         raise ValueError('--port must be in 1..65535')
     import uvicorn
 
     directory = settings.data_dir
-    with (run_lock(service_lock(directory, 'web')), service_log(directory, 'web', settings.log_level),
-          stop_channel(directory, 'web') as stop_requested):
-        app = create_app(settings)
+    with (run_lock(service_lock(directory, 'web')), socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener,
+          service_log(directory, 'web', settings.log_level, current=instance.current),
+          stop_channel(directory, 'web', current=instance.current) as stop_requested):
+        if os.name == 'nt':
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            listener.bind(('127.0.0.1', port))
+        except OSError as error:
+            raise RuntimeError(
+                f'Cannot listen on 127.0.0.1:{port} for {directory.parent}. '
+                'Choose a free port using --port or web.port.'
+            ) from error
+        instance.check()
+        app = create_app(settings, instance=instance)
 
         class LocalServer(uvicorn.Server):
             async def on_tick(self, counter):
                 return stop_requested() or await super().on_tick(counter)
 
         server = LocalServer(uvicorn.Config(
-            app, host='127.0.0.1', port=args.port, workers=1, proxy_headers=True,
+            app, host='127.0.0.1', port=port, workers=1, proxy_headers=True,
             forwarded_allow_ips='127.0.0.1', access_log=False, server_header=False, log_config=None,
         ))
         log = logging.getLogger(__name__)
-        log.info('web_starting host=127.0.0.1 port=%s', args.port)
+        log.info('web_starting instance=%s host=127.0.0.1 port=%s', directory.parent, port)
         try:
-            server.run()
+            server.run(sockets=[listener])
             if not server.started:
                 raise RuntimeError('web server failed to start')
         finally:

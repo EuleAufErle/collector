@@ -67,12 +67,13 @@ def read_logs(directory, level, token=''):
 
 
 class TelegramBot:
-    def __init__(self, session, db, config_path, directory, settings):
+    def __init__(self, session, db, config_path, directory, settings, *, current=lambda: True):
         self.session = session
         self.db = db
         self.settings = settings
         self.directory = directory
-        self.config = BotConfig(config_path, db)
+        self.current = current
+        self.config = BotConfig(config_path, db, current=current)
         self.buttons = {}
         self.prompt = None
 
@@ -108,12 +109,14 @@ class TelegramBot:
 
     async def run(self):
         offset = int(self.db.control('telegram_offset') or 0)
-        while True:
+        while self.current():
             try:
                 updates = await self.api('getUpdates', {
                     'offset': offset, 'timeout': 25, 'allowed_updates': ['message', 'callback_query'],
                 })
                 for update in updates:
+                    if not self.current():
+                        return
                     try:
                         await self.dispatch(update)
                     except ValueError as error:
@@ -320,7 +323,7 @@ class TelegramBot:
         try:
             with run_lock(service_lock(self.directory, 'collector')):
                 config = read_config(self.config.path, None)
-                storage = LocalStorage(self.directory / 'media')
+                storage = LocalStorage(self.directory / 'media', current=self.current)
                 await CollectorService(self.db, storage, config)._clean_removed(set())
         except RuntimeError:
             # A live collector owns disk changes and will apply the same durable request.

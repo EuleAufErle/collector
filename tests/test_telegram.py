@@ -94,7 +94,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_manual_queue_polls_unconfigured_board_and_respects_pause(self):
         fixture = Fixture()
-        config = Config(None, {}, [], min_free_bytes=0, manual_threads=ManualConfig(60_000, 999, 20, 50),
+        config = Config({}, [], min_free_bytes=0, manual_threads=ManualConfig(60_000, 999, 20, 50),
                         manual_adapters={'4chan': fixture})
         self.db.manual.add(('4chan', 'zz', 90))
         self.db.set_control('paused', '1')
@@ -115,7 +115,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
     async def test_removing_regular_source_clears_queue_and_keeps_downloaded(self):
         fixture = Fixture()
         scopes = [ScopeConfig('regular', 'b', '4chan', '4chan')]
-        config = Config(None, {'regular': SourceConfig(fixture, 60_000)}, scopes, min_free_bytes=0)
+        config = Config({'regular': SourceConfig(fixture, 60_000)}, scopes, min_free_bytes=0)
         self.db.sync_scopes(scopes, 1)
         scope = {'source_id': 'regular', 'scope_key': 'b'}
         self.db.commit_scan(scope, [Occurrence('saved', {})], None, 120_000, 100, 1)
@@ -124,7 +124,7 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         await worker._download(job)
         self.db.commit_scan(scope, [Occurrence('waiting', {})], {'nextListAt': 120_000}, 120_000, 100, 1)
         self.db.sync_scopes([], 2, configured_ids=set())
-        await CollectorService(self.db, self.storage, Config(None, {}, []))._clean_removed(set())
+        await CollectorService(self.db, self.storage, Config({}, []))._clean_removed(set())
         status = self.db.status(2)
         self.assertEqual((status['queue']['done'], status['queue']['waiting']), (1, 0))
         self.assertEqual(self.db._db.execute('SELECT count(*) FROM media_occurrences').fetchone()[0], 1)

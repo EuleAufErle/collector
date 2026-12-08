@@ -31,4 +31,5 @@ telegram = ["ruamel.yaml>=0.18.6,<0.20"]
 include = ["collector", "collector.*"]
 
 [tool.setuptools.package-data]
+"collector" = ["templates/*.yaml"]
 "collector.web" = ["templates/*.html", "static/*.css", "static/*.js", "static/*.webmanifest", "static/*.png"]
