@@ -111,18 +111,62 @@ def _restore_original(directory, media, min_free_bytes, check=lambda: None, curr
             temporary.unlink(missing_ok=True)
 
 
-def usage_rows(connection):
-    return [dict(row) for row in connection.execute("""
-        SELECT s.source_id, s.originals_limit, s.archive_limit, s.batch_bytes, s.paused_reason,
-            coalesce((SELECT sum(m.size) FROM media m WHERE m.owner_source_id = s.source_id
-                      AND m.retention_state = 'original'), 0) AS original_bytes,
-            coalesce((SELECT sum(a.size) FROM retention_archives a WHERE a.source_id = s.source_id
-                      AND a.state <> 'building'), 0) AS archive_bytes,
-            coalesce((SELECT sum(m.size) FROM media m WHERE m.owner_source_id = s.source_id
-                      AND m.retention_state = 'original' AND m.deletion_requested_at IS NOT NULL), 0)
-                AS marked_bytes
-        FROM retention_sources s ORDER BY s.source_id
-    """)]
+def review_breakdown(relevant, irrelevant, unreviewed):
+    counts = {'relevant': relevant, 'irrelevant': irrelevant, 'unreviewed': unreviewed}
+    total = sum(counts.values())
+    return {'total': total, **{
+        label: {'count': count, 'percent': round(100 * count / total, 1) if total else 0.0}
+        for label, count in counts.items()
+    }}
+
+
+def usage_rows(connection, policies=None):
+    rows = {row['source_id']: dict(row) for row in connection.execute("""
+        WITH saved AS (
+            SELECT m.owner_source_id AS source_id,
+                sum(m.size) FILTER (WHERE m.retention_state = 'original') AS original_bytes,
+                sum(m.size) FILTER (WHERE m.retention_state = 'original' AND m.deletion_requested_at IS NOT NULL)
+                    AS marked_bytes,
+                count(*) FILTER (WHERE m.retention_state = 'original') AS original_count,
+                count(*) FILTER (WHERE m.retention_state = 'archived') AS archive_count,
+                count(*) FILTER (WHERE r.is_relevant = 1) AS relevant,
+                count(*) FILTER (WHERE r.is_relevant = 0) AS irrelevant,
+                count(*) FILTER (WHERE r.is_relevant IS NULL) AS unreviewed
+            FROM media m LEFT JOIN media_review r ON r.media_id = m.id
+            WHERE m.retention_state IN ('original', 'archived')
+            GROUP BY m.owner_source_id
+        ), archives AS (
+            SELECT source_id, sum(size) AS archive_bytes
+            FROM retention_archives WHERE state <> 'building' GROUP BY source_id
+        ), sources AS (
+            SELECT source_id FROM retention_sources
+            UNION SELECT source_id FROM saved
+            UNION SELECT source_id FROM archives
+        )
+        SELECT sources.source_id, s.originals_limit, s.archive_limit, s.batch_bytes, s.paused_reason,
+            m.original_bytes, a.archive_bytes, m.marked_bytes, m.original_count, m.archive_count,
+            m.relevant, m.irrelevant, m.unreviewed
+        FROM sources
+        LEFT JOIN retention_sources s ON s.source_id = sources.source_id
+        LEFT JOIN saved m ON m.source_id IS sources.source_id
+        LEFT JOIN archives a ON a.source_id = sources.source_id
+    """)}
+    for source_id, policy in (policies or {}).items():
+        row = rows.setdefault(source_id, {'source_id': source_id})
+        if row.get('originals_limit') is None:
+            row.update(originals_limit=policy.originals_limit_bytes, archive_limit=policy.archive_limit_bytes,
+                       batch_bytes=policy.batch_bytes)
+
+    for row in rows.values():
+        for field in ('originals_limit', 'archive_limit', 'batch_bytes', 'paused_reason'):
+            row.setdefault(field, None)
+        for field in ('original_bytes', 'archive_bytes', 'marked_bytes', 'original_count', 'archive_count'):
+            row[field] = row.get(field) or 0
+        row['review'] = review_breakdown(*(row.pop(label, None) or 0 for label in ('relevant', 'irrelevant', 'unreviewed')))
+        for kind, limit_field in (('original', 'originals_limit'), ('archive', 'archive_limit')):
+            limit = row[limit_field]
+            row[f'{kind}_percent'] = round(100 * row[f'{kind}_bytes'] / limit, 1) if limit else None
+    return sorted(rows.values(), key=lambda row: (row['source_id'] is None, row['source_id'] or ''))
 
 
 class Retention:

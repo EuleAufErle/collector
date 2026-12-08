@@ -8,7 +8,7 @@ import aiohttp
 import yaml
 
 from .bot_config import POLICY_DEFAULTS, SOURCE_FIELDS, BotConfig
-from .config import MANUAL_SOURCE_ID, POLICY_FIELDS, ConfigLoader, read_config
+from .config import MANUAL_SOURCE_ID, POLICY_FIELDS, ConfigLoader, configured_policies, read_config
 from .manual_queue import canonical_url, parse_thread_url, thread_key
 from .run_lock import run_lock
 from .runtime import service_lock
@@ -64,6 +64,43 @@ def read_logs(directory, level, token=''):
                 pass
         records.extend(role_records)
     return [line for _, line in sorted(records)[-10:]]
+
+
+def _review_text(review):
+    return ', '.join(f"{label} {review[key]['count']} ({review[key]['percent']:g}%)"
+                     for key, label in (('relevant', 'актуальные'), ('irrelevant', 'неактуальные'),
+                                        ('unreviewed', 'неотмеченные')))
+
+
+def _usage_text(used, limit, percent):
+    def mib(size):
+        return f'{size / 1024**2:.2f}'.rstrip('0').rstrip('.').replace('.', ',')
+
+    if limit is None:
+        return f'{mib(used)} МиБ, без указанного лимита'
+    fraction = f' ({percent:g}%)' if percent is not None else ''
+    return f'{mib(used)} / {mib(limit)} МиБ{fraction}'
+
+
+def _status_pages(state, status):
+    queue = status['queue']
+    review = status['review']
+    page = (f'{state}\nОжидают {queue["waiting"]}, скачиваются {queue["downloading"] + queue["staged"]}, '
+            f'сохранены {queue["done"]}, ошибки {queue["failed"] + queue["unavailable"]}.\n'
+            f'Разметка сохранённых медиа · {_review_text(review)}')
+    for row in status['retention']:
+        name = 'Ручные треды' if row['source_id'] == MANUAL_SOURCE_ID else row['source_id'] or 'Без источника'
+        originals = _usage_text(row['original_bytes'], row['originals_limit'], row['original_percent'])
+        archives = _usage_text(row['archive_bytes'], row['archive_limit'], row['archive_percent'])
+        detail = (f'{name}\nОригиналы · {originals} · медиа {row["original_count"]}\n'
+                  f'Архивы · {archives} · медиа {row["archive_count"]}\n'
+                  f'Разметка · {_review_text(row["review"])}')
+        if len(page) + len(detail) + 2 > 3900:
+            yield page
+            page = detail
+        else:
+            page += '\n\n' + detail
+    yield page
 
 
 class TelegramBot:
@@ -177,15 +214,15 @@ class TelegramBot:
             self.db.set_control('paused', '1' if paused else '0')
             await self.tell('Обе очереди поставлены на паузу.' if paused else 'Опрос обеих очередей разрешён.')
         elif command == '/status':
-            queue = self.db.status(now_ms())['queue']
+            status = self.db.status(now_ms(), policies=configured_policies(self.config.path))
             try:
                 with run_lock(service_lock(self.directory, 'collector')):
                     state = 'Сборщик остановлен'
             except RuntimeError:
                 state = 'Сборщик запущен'
             state += ' · Пауза включена' if self.db.paused() else ' · Опрос разрешён'
-            await self.tell(f'{state}\nОжидают {queue["waiting"]}, скачиваются {queue["downloading"]}, '
-                            f'сохранены {queue["done"]}, ошибки {queue["failed"] + queue["unavailable"]}.')
+            for page in _status_pages(state, status):
+                await self.tell(page)
         elif command == '/threads':
             rows = self.db.manual.list()
             names = {'active': 'Отслеживается', 'gone': 'Недоступен', 'removing': 'Очищается', 'removed': 'Снят'}

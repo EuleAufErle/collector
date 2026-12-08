@@ -16,6 +16,7 @@ from ..config import ConfigLoader, log_level, protect_relevant
 from ..schema import SCHEMA_VERSION
 from .auth import Auth
 from .catalog import Catalog
+from .media import find_ffmpeg
 
 
 _WEB = Path(__file__).parent
@@ -37,6 +38,7 @@ class WebSettings:
     log_level: str = 'INFO'
     ffmpeg_path: Path | None = None
     port: int = 8080
+    config_path: Path | None = None
 
 
 def read_web_settings(config_path: Path, directory: Path) -> WebSettings:
@@ -65,7 +67,9 @@ def read_web_settings(config_path: Path, directory: Path) -> WebSettings:
         ffmpeg = (config_path.resolve().parent / ffmpeg).resolve()
         if not ffmpeg.is_file():
             raise ValueError(f'FFmpeg executable not found: {ffmpeg}')
-    return WebSettings(directory, login, key_hash, protect_relevant(config), log_level(config), ffmpeg, port)
+    else:
+        ffmpeg = find_ffmpeg()
+    return WebSettings(directory, login, key_hash, protect_relevant(config), log_level(config), ffmpeg, port, config_path)
 
 
 def create_app(settings: WebSettings, *, initialize_sessions: bool = True, instance=None):
@@ -83,7 +87,8 @@ def create_app(settings: WebSettings, *, initialize_sessions: bool = True, insta
                 cookie_scope=instance.cookie_scope if instance else None, current=current)
     if initialize_sessions:
         auth.initialize()
-    catalog = Catalog(settings.data_dir, settings.protect_relevant, settings.ffmpeg_path, current=current)
+    catalog = Catalog(settings.data_dir, settings.protect_relevant, settings.ffmpeg_path, current=current,
+                      config_path=settings.config_path)
 
     async def home(request: Request):
         return HTMLResponse(shell.replace('{{csrf}}', html.escape(request.state.csrf_token, quote=True)))

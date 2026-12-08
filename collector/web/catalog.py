@@ -13,6 +13,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from ..config import configured_policies
 from ..db import CollectorDB
 from ..source import now_ms
 from ..thread_queue import ThreadQueue
@@ -27,6 +28,19 @@ _CURSOR = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _PAGE_COLUMNS = """
     m.id, m.media_type, m.size, m.first_saved_at, o.original_name AS name,
     o.source_type, json_extract(o.metadata_json, '$.board') AS board,
+    json_extract(o.metadata_json, '$.thread') AS thread,
+    coalesce(nullif(json_extract(o.metadata_json, '$.threadTitle'), ''), (
+        SELECT coalesce(nullif(json_extract(t.metadata_json, '$.threadTitle'), ''),
+                        nullif(json_extract(t.metadata_json, '$.subject'), ''), substr(t.source_text, 1, 160))
+        FROM media_occurrences t
+        WHERE t.namespace = o.namespace
+            AND json_extract(t.metadata_json, '$.board') = json_extract(o.metadata_json, '$.board')
+            AND json_extract(t.metadata_json, '$.thread') = json_extract(o.metadata_json, '$.thread')
+            AND (nullif(json_extract(t.metadata_json, '$.threadTitle'), '') IS NOT NULL
+                 OR json_extract(t.metadata_json, '$.post') = json_extract(t.metadata_json, '$.thread'))
+        ORDER BY nullif(json_extract(t.metadata_json, '$.threadTitle'), '') IS NULL, t.id
+        LIMIT 1
+    )) AS thread_title,
     r.is_relevant, coalesce(r.version, 0) AS review_version, m.owner_source_id,
     m.retention_state, m.deletion_requested_at, m.retention_changed_at,
     restore.state AS restore_state, restore.error AS restore_error
@@ -74,6 +88,9 @@ def _item(row):
     item = dict(row)
     item["name"] = item["name"] or f"media-{item['id']}"
     item["board"] = item["board"] if isinstance(item["board"], str) else None
+    item["thread"] = _metadata_value(item["thread"])
+    title = item["thread_title"]
+    item["thread_title"] = (" ".join(title.split())[:160] or None) if isinstance(title, str) else None
     if item["is_relevant"] is not None:
         item["is_relevant"] = bool(item["is_relevant"])
     return item
@@ -176,10 +193,11 @@ def _write_review(conn, media_id, version, value, now):
 
 class Catalog:
     def __init__(self, data_dir: Path, protect_relevant: bool = False, ffmpeg_path: Path | None = None,
-                 *, current=lambda: True):
+                 *, current=lambda: True, config_path: Path | None = None):
         self.data_dir = Path(data_dir).resolve()
         self.db_path = self.data_dir / "collector.sqlite"
         self.current = current
+        self.config_path = config_path
         self.files = MediaFiles(self.data_dir, ffmpeg_path, current=current)
         self.protect_relevant = protect_relevant
 
@@ -495,7 +513,7 @@ class Catalog:
         if not self.current():
             return _error('Collector instance was replaced', 503)
         with closing(CollectorDB(self.db_path, readonly=True)) as db:
-            status = db.status(now_ms())
+            status = db.status(now_ms(), policies=configured_policies(self.config_path))
             status["threads"] = db.threads.list()
         status["scopes"] = [scope for scope in status["scopes"] if scope["enabled"]]
         try:

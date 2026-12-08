@@ -1,6 +1,7 @@
 import io
 import json
 import sqlite3
+import subprocess
 import unittest
 import zipfile
 from contextlib import closing
@@ -20,6 +21,7 @@ from blake3 import blake3
 from collector.db import CollectorDB
 from collector.source import ScopeConfig
 from collector.web.catalog import Catalog
+from collector.web.media import find_ffmpeg
 
 
 class CatalogTests(unittest.IsolatedAsyncioTestCase):
@@ -83,6 +85,52 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(stale.status_code, 409)
         page = (await self.client.get("/api/media", params=query)).json()
         self.assertEqual(page["items"][0]["id"], first)
+
+    async def test_mobile_returns_titles_from_the_selected_thread(self):
+        reply, _ = self._media(b"reply", board="po")
+        opener, _ = self._media(b"opener", board="po")
+        other, _ = self._media(b"other board", board="wg")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("""UPDATE media_occurrences SET metadata_json = json_set(
+                metadata_json, '$.post', 42, '$.subject', 'Бумажные модели') WHERE media_id = ?""", (opener,))
+            db.execute("""UPDATE media_occurrences SET metadata_json = json_set(
+                metadata_json, '$.threadTitle', 'Другая доска') WHERE media_id = ?""", (other,))
+        page = (await self.client.get("/api/media", params={"kind": "visual"})).json()
+        items = {item["id"]: item for item in page["items"]}
+        self.assertEqual(items[reply]["thread"], 42)
+        self.assertEqual(items[reply]["thread_title"], "Бумажные модели")
+        self.assertEqual(items[other]["thread_title"], "Другая доска")
+        detail = (await self.client.get(f"/api/media/{reply}")).json()
+        self.assertEqual(detail["thread_title"], items[reply]["thread_title"])
+
+    async def test_status_counts_unique_saved_media_and_separate_quota_percentages(self):
+        relevant, _ = self._media(b"12345")
+        irrelevant, _ = self._media(b"123456")
+        unreviewed, _ = self._media(b"1234567")
+        deleted, _ = self._media(b"12345678")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("INSERT INTO retention_sources VALUES ('demo', 20, 8, 4, NULL)")
+            db.execute("INSERT INTO retention_sources VALUES ('@manual', 28, 0, 4, NULL)")
+            db.execute("UPDATE media SET owner_source_id = 'demo'")
+            db.execute("UPDATE media SET owner_source_id = '@manual' WHERE id = ?", (unreviewed,))
+            db.execute("UPDATE media SET retention_state = 'deleted' WHERE id = ?", (deleted,))
+            db.execute("INSERT INTO retention_archives VALUES (1, 'demo', 'ready', 4, 1, 1)")
+            db.execute("UPDATE media SET retention_state = 'archived', archive_id = 1 WHERE id = ?", (irrelevant,))
+            db.executemany("INSERT INTO media_review VALUES (?, ?, 1, 1)",
+                           [(relevant, 1), (irrelevant, 0), (deleted, 1)])
+            db.execute("""INSERT INTO media_occurrences (
+                namespace, external_key, source_type, source_id, locator_json, metadata_json,
+                metadata_version, discovered_at, media_id
+            ) VALUES ('2ch', 'duplicate', '2ch', '@manual', '{}', '{}', 1, 123, ?)""", (relevant,))
+
+        status = (await self.client.get("/api/status")).json()
+        rows = {row["source_id"]: row for row in status["retention"]}
+        self.assertEqual(rows["demo"]["original_percent"], 25)
+        self.assertEqual(rows["demo"]["archive_percent"], 50)
+        self.assertEqual(rows["demo"]["review"]["relevant"], {"count": 1, "percent": 50})
+        self.assertEqual(rows["@manual"]["review"]["unreviewed"], {"count": 1, "percent": 100})
+        self.assertEqual(status["review"]["total"], 3)
+        self.assertEqual(status["review"]["irrelevant"], {"count": 1, "percent": 33.3})
 
     async def test_bulk_actions_and_export_of_original_archived_and_deleted(self):
         first, _ = self._media(b"first")
@@ -183,6 +231,27 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(first.headers["content-type"], "image/webp")
             self.assertEqual(first.content, second.content)
             self.assertEqual(generator.call_count, 1)
+
+    async def test_ffmpeg_extracts_real_mp4_and_webm_previews(self):
+        ffmpeg = find_ffmpeg()
+        if ffmpeg is None:
+            self.skipTest("FFmpeg is unavailable")
+        catalog = Catalog(self.root, ffmpeg_path=ffmpeg)
+        app = Starlette(routes=catalog.routes())
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://collector.test") as client:
+            for extension, codec in (("mp4", "libx264"), ("webm", "libvpx")):
+                with self.subTest(extension=extension):
+                    clip = self.root / f"fixture.{extension}"
+                    subprocess.run([
+                        str(ffmpeg), "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=32x24:r=5:d=0.4",
+                        "-c:v", codec, str(clip),
+                    ], capture_output=True, check=True, timeout=15)
+                    media_id, _ = self._media(clip.read_bytes(), f"video/{extension}", clip.name)
+                    response = await client.get(f"/media/{media_id}/preview")
+                    self.assertEqual(response.status_code, 200, response.text if response.status_code != 200 else "")
+                    self.assertEqual(response.headers["content-type"], "image/webp")
+                    with Image.open(io.BytesIO(response.content)) as rendered:
+                        self.assertGreater(rendered.width, 0)
 
     async def test_reviews_and_tag_sessions_are_versioned(self):
         media, _ = self._media(b"file", source_url="javascript:alert(1)")

@@ -50,6 +50,22 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(parse_thread_url('https://boards.4chan.org.evil.example/pr/thread/42'))
         self.assertIsNone(parse_thread_url('https://evil.example@2ch.org/pr/res/42.html'))
 
+    async def test_status_includes_the_manual_source_before_collector_start(self):
+        bot = TelegramBot(None, self.db, self.yaml, self.root, TelegramConfig('test-only', 12))
+        messages = []
+
+        async def transport(method, payload):
+            self.assertEqual(method, 'sendMessage')
+            messages.append(payload['text'])
+
+        bot.api = transport
+        await bot.message('/status', [])
+        self.assertEqual(len(messages), 1)
+        self.assertIn('Ручные треды', messages[0])
+        self.assertIn('regular', messages[0])
+        self.assertIn('Оригиналы · 0 / 1024 МиБ (0%)', messages[0])
+        self.assertIn('неотмеченные 0 (0%)', messages[0])
+
     async def test_bot_owner_only_duplicate_and_confirmed_rewatch(self):
         bot = TelegramBot(None, self.db, self.yaml, self.root, TelegramConfig('test-only', 12))
         messages = []

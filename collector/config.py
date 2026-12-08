@@ -119,6 +119,16 @@ def read_config(path: Path, http: HttpClient) -> Config:
     return parse_config(path.read_text(encoding='utf-8-sig'), http)
 
 
+def configured_policies(path: Path | None):
+    if path is None:
+        return {}
+    try:
+        return read_config(path, None).retention_policies
+    except (OSError, UnicodeError, ValueError, yaml.YAMLError):
+        # Status can still show the applied database quotas during an invalid edit.
+        return {}
+
+
 def _quota(options, prefix):
     return (
         _integer(options.get('originals_limit_mib', 1024), f'{prefix}.originals_limit_mib', 1, 1_048_576) * _MIB,

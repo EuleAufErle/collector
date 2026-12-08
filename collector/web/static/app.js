@@ -730,6 +730,17 @@ async function applyThreadAction(menu, key) {
   }
 }
 
+function formatReviews(review) {
+  if (!review?.total) return 'Сохранённых медиа пока нет';
+  return [['relevant', 'Актуальные'], ['irrelevant', 'Неактуальные'], ['unreviewed', 'Неотмеченные']]
+    .map(([key, label]) => `${label} ${review[key].count} (${review[key].percent}%)`).join(' · ');
+}
+
+function formatQuota(used, limit, percent) {
+  if (limit == null) return size(used) + ' · без указанного лимита';
+  return size(used) + ' / ' + size(limit) + (percent == null ? '' : ' (' + percent + '%)');
+}
+
 function drawStatus(status) {
   const queue = status.queue || {};
   if (!find('[data-thread-queue]').contains(document.activeElement) || document.activeElement.tagName !== 'SELECT') {
@@ -745,6 +756,7 @@ function drawStatus(status) {
     item.append(el('b', value), label);
     return item;
   }));
+  find('[data-review-totals]').textContent = formatReviews(status.review);
   const pauses = new Map((status.pauses || []).map(pause => [pause.namespace, pause]));
   const quotaReasons = {
     archive_quota_blocked: 'Архивы достигли лимита',
@@ -755,13 +767,14 @@ function drawStatus(status) {
   const quotaList = find('[data-storage-quotas]');
   quotaList.hidden = quotas.length === 0;
   quotaList.replaceChildren(...quotas.map(quota => detailRow(
-    quota.source_id,
+    quota.source_id === '@manual' ? 'Ручные треды' : quota.source_id || 'Без источника',
     [
-      'Оригиналы ' + size(quota.original_bytes) + ' / ' + size(quota.originals_limit),
-      'Архивы ' + size(quota.archive_bytes) + ' / ' + size(quota.archive_limit),
+      'Оригиналы (' + quota.original_count + ') ' + formatQuota(quota.original_bytes, quota.originals_limit, quota.original_percent),
+      'Архивы (' + quota.archive_count + ' медиа) ' + formatQuota(quota.archive_bytes, quota.archive_limit, quota.archive_percent),
       quota.marked_bytes ? 'К удалению ' + size(quota.marked_bytes) : '',
       quota.paused_reason ? 'Сбор приостановлен. ' + (quotaReasons[quota.paused_reason] || '') : '',
     ].filter(Boolean).join(' · '),
+    formatReviews(quota.review),
   )));
   const scopes = status.scopes || [];
   updateBoards(scopes.filter(scope => ['4chan', '2ch'].includes(scope.sourceType)).map(scope => ({

@@ -3,6 +3,7 @@
 const find = selector => document.querySelector(selector);
 const csrf = find('meta[name="csrf-token"]').content;
 const form = find('[data-filters]');
+const autoplay = form.elements.autoplay;
 const card = find('[data-card]');
 const yes = find('[data-rate="yes"]');
 const no = find('[data-rate="no"]');
@@ -14,6 +15,9 @@ const history = [];
 const dates = new Intl.DateTimeFormat('ru', { day: 'numeric', month: 'short', year: 'numeric' });
 let items = [], current, nextCursor, loaded, busy = false, preloaded, pointer, onRetry;
 let deferredInstall;
+try {
+  autoplay.checked = localStorage.getItem('collector:mobile:autoplay') === 'true';
+} catch { /* The setting still works for this page. */ }
 
 class RequestError extends Error {
   constructor(status) {
@@ -88,35 +92,33 @@ function message(text) {
   card.replaceChildren(paragraph);
 }
 
-function play(item) {
+function play(item, automatic = false) {
   const video = document.createElement('video');
   video.controls = true;
   video.playsInline = true;
+  video.muted = automatic;
   video.preload = 'none';
   video.poster = mediaPath(item, 'preview');
   video.src = mediaPath(item, 'content');
   video.setAttribute('aria-label', item.name);
   video.addEventListener('error', () => {
-    if (current?.id === item.id) message('Не удалось воспроизвести видео.');
+    if (video.isConnected) message('Не удалось воспроизвести видео.');
   });
-  card.replaceChildren(video);
-  video.play().catch(() => {});
+  const gestures = document.createElement('div');
+  gestures.className = 'video-gestures';
+  gestures.setAttribute('aria-hidden', 'true');
+  card.replaceChildren(video, gestures);
+  video.play().catch(error => {
+    if (automatic && video.isConnected && error.name === 'NotAllowedError') showPoster(item);
+  });
 }
 
-function render() {
-  pointer = null;
-  clearGesture();
-  find('[data-meta]').textContent = '';
-  if (!current) {
-    message(loaded && nextCursor === null ? 'Медиа для разметки закончились.' : 'Загружаем медиа…');
-    return;
-  }
-  const item = current;
+function showPoster(item) {
   const video = isVideo(item);
   const image = preloaded?.id === item.id ? preloaded.image : prepare(item);
   card.replaceChildren(image);
   function imageUnavailable() {
-    if (current?.id !== item.id) return;
+    if (current?.id !== item.id || !image.isConnected) return;
     if (video) image.hidden = true;
     else message('Не удалось открыть изображение.');
   }
@@ -137,13 +139,29 @@ function render() {
     });
     card.append(button);
   }
+}
+
+function render() {
+  pointer = null;
+  clearGesture();
+  card.querySelector('video')?.pause();
+  find('[data-meta]').textContent = '';
+  if (!current) {
+    message(loaded && nextCursor === null ? 'Медиа для разметки закончились.' : 'Загружаем медиа…');
+    return;
+  }
+  const item = current;
+  if (isVideo(item) && autoplay.checked) play(item, true);
+  else showPoster(item);
   const source = [item.source_type, item.board ? '/' + item.board + '/' : ''].filter(Boolean).join(' ');
   const label = item.is_relevant === null ? 'Без оценки' : item.is_relevant ? 'Актуально' : 'Неактуально';
-  find('[data-meta]').textContent = [source, dates.format(item.first_saved_at), label].filter(Boolean).join(' · ');
+  const thread = item.thread_title || (item.thread ? 'Тред №' + item.thread : '');
+  find('[data-meta]').textContent = [source, thread, dates.format(item.first_saved_at), label].filter(Boolean).join(' · ');
   preloaded = items[0] ? { id: items[0].id, image: prepare(items[0]) } : null;
 }
 
 async function advance() {
+  card.querySelector('video')?.pause();
   if (!items.length && (!loaded || nextCursor !== null)) {
     const query = new URLSearchParams({ kind: 'visual', order: form.elements.order.value, limit: '24' });
     const source = form.elements.source.value;
@@ -292,7 +310,16 @@ yes.addEventListener('click', () => rate(true));
 no.addEventListener('click', () => rate(false));
 undo.addEventListener('click', undoVote);
 retry.addEventListener('click', () => onRetry?.());
-form.addEventListener('change', () => action(reset));
+form.addEventListener('change', event => {
+  if (event.target !== autoplay) {
+    action(reset);
+    return;
+  }
+  try {
+    localStorage.setItem('collector:mobile:autoplay', String(autoplay.checked));
+  } catch { /* The setting still works for this page. */ }
+  if (current && isVideo(current)) render();
+});
 form.addEventListener('submit', event => event.preventDefault());
 find('[data-logout]').addEventListener('click', async () => {
   try {

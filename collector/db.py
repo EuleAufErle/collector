@@ -386,8 +386,8 @@ class CollectorDB:
         """, (now, now, job_id))
         return result.rowcount > 0
 
-    def status(self, now):
-        from .retention import usage_rows
+    def status(self, now, *, policies=None):
+        from .retention import review_breakdown, usage_rows
 
         scopes = self._db.execute("""
             SELECT source_id AS sourceId, scope_key AS scopeKey, source_type AS sourceType,
@@ -414,6 +414,9 @@ class CollectorDB:
             FROM download_jobs AS j JOIN media_occurrences AS o ON o.id = j.occurrence_id
             WHERE j.last_error IS NOT NULL ORDER BY j.id DESC LIMIT 20
         """)
+        usage = usage_rows(self._db, policies)
+        reviews = review_breakdown(*(sum(row['review'][label]['count'] for row in usage)
+                                     for label in ('relevant', 'irrelevant', 'unreviewed')))
         return {
             "scopes": [dict(row) for row in scopes],
             "queue": queue,
@@ -422,7 +425,8 @@ class CollectorDB:
             "parked": parked,
             "errors": [dict(row) for row in errors],
             "pauses": self.get_namespace_pauses(now),
-            "retention": usage_rows(self._db),
+            "retention": usage,
+            "review": reviews,
             "paused": self.paused(),
         }
 

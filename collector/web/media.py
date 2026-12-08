@@ -4,6 +4,7 @@ import re
 import stat
 import subprocess
 from pathlib import Path
+from shutil import which
 from tempfile import NamedTemporaryFile
 
 from anyio import Lock
@@ -28,6 +29,18 @@ _IMAGE_FORMATS = {
 }
 _MP4_BRANDS = {b"isom", b"iso2", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"M4V "}
 _WINDOWS_DEVICE_NAMES = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE)
+
+
+def find_ffmpeg():
+    executable = which("ffmpeg")
+    if executable:
+        return Path(executable).resolve()
+    try:
+        from imageio_ffmpeg import get_ffmpeg_exe
+        executable = which(get_ffmpeg_exe())
+    except (ImportError, OSError, RuntimeError):
+        return None
+    return Path(executable).resolve() if executable else None
 
 
 def _media_type(header):
@@ -213,13 +226,15 @@ class MediaFiles:
             return _missing()
         source_path, source_info, media_type = original
         image_format = _IMAGE_FORMATS.get(media_type)
-        video_format = _VIDEO_FORMATS.get(media_type) if self.ffmpeg_path else None
+        video_format = _VIDEO_FORMATS.get(media_type)
         if not video_format and (image_format is None or source_info.st_size > _PREVIEW_INPUT_LIMIT):
             return _missing()
 
         digest = media["blake3"]
         path = self.preview_dir / digest[:2] / f"{digest}.webp"
         info = await run_in_threadpool(self._cached, path)
+        if info is None and video_format and not self.ffmpeg_path:
+            return _missing()
         if info is None:
             lock = self._video_preview_lock if video_format else self._preview_lock
             async with lock:

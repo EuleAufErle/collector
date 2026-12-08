@@ -45,6 +45,8 @@ def run_web_command(args, config_path=None, instance=None):
 
     instance.check()
     settings = read_web_settings(config_path, instance.directory)
+    if settings.ffmpeg_path is None:
+        logging.getLogger(__name__).warning('video_previews_disabled install the web extras or configure web.ffmpeg_path')
     if args.web_command == 'check':
         create_app(settings, initialize_sessions=False, instance=instance)
         print(f'Web configuration OK: {settings.data_dir}')
