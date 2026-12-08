@@ -24,6 +24,8 @@ let viewer = null;
 let listPosition = [];
 let galleryFocus = null;
 let statusRequest;
+let nextArchive;
+let archiveRequest;
 let searchTimer;
 
 class RequestError extends Error {
@@ -47,7 +49,7 @@ async function request(path, { method = 'GET', body, signal, binary = false } = 
   }
   if (!response.ok) throw new RequestError(response.status);
   if (response.status === 204) return null;
-  if (binary) return response.blob();
+  if (binary) return { blob: await response.blob(), exportId: response.headers.get('X-Collector-Export-Id') };
   return response.json();
 }
 
@@ -239,11 +241,11 @@ async function applyBatch(action) {
   const ids = [...selected.keys()];
   try {
     if (action === 'export') {
-      const blob = await request('/api/media/export', { method: 'POST', body: { ids }, binary: true });
+      const { blob, exportId } = await request('/api/media/export', { method: 'POST', body: { ids }, binary: true });
       const url = URL.createObjectURL(blob);
       const link = el('a');
       link.href = url;
-      link.download = 'collector-export.zip';
+      link.download = exportId ? 'collector-' + exportId + '.zip' : 'collector-export.zip';
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 30_000);
       setFeedback('[data-batch-feedback]', 'ZIP готов.');
@@ -457,6 +459,21 @@ function historyRow(event) {
   return detailRow(title, date(event.created_at), event.tags?.join(', '));
 }
 
+function exportRow(entry) {
+  const destination = { web: 'Браузер', telegram: 'Telegram', cold: 'Холодное хранилище' };
+  const confirmed = { web: 'Передано в браузер', telegram: 'Доставлено в чат', cold: 'Копия проверена' };
+  const delivery = { delivered: confirmed[entry.destination], unconfirmed: 'Доставка не подтверждена',
+    prepared: 'Доставка не завершена', failed: 'Ошибка выгрузки' };
+  const receipt = entry.destination === 'telegram' && entry.receipt?.message_id
+    ? 'Чат ' + entry.target + ' · сообщение ' + entry.receipt.message_id : '';
+  const details = [date(entry.completed_at || entry.requested_at), delivery[entry.state],
+    entry.includes_file ? '' : 'Только метаданные', receipt,
+    entry.source_archive_id ? 'Локальный архив №' + entry.source_archive_id : ''];
+  const row = detailRow(destination[entry.destination], details.filter(Boolean).join(' · '), entry.filename);
+  row.append(el('small', 'Выгрузка ' + entry.export_id + ' · часть ' + entry.part));
+  return row;
+}
+
 function drawSection(view) {
   for (const button of findAll('[data-section]')) {
     button.setAttribute('aria-pressed', String(button.dataset.section === view.section));
@@ -469,7 +486,11 @@ function drawSection(view) {
     find('[data-panel="posts"]').replaceChildren(...rows);
   }
   if (view.section === 'history') {
-    const rows = view.file?.history?.map(historyRow) || [];
+    const events = [
+      ...(view.file?.history || []).map(event => [event.created_at, historyRow(event)]),
+      ...(view.file?.export_history || []).map(entry => [entry.completed_at || entry.requested_at, exportRow(entry)]),
+    ];
+    const rows = events.sort(([a], [b]) => b - a).map(([, row]) => row);
     if (!rows.length) rows.push(detailRow(view.file ? 'Пока без изменений' : 'Загружаем историю…'));
     find('[data-panel="history"]').replaceChildren(...rows);
   }
@@ -819,6 +840,35 @@ async function loadStatus() {
   }
 }
 
+async function loadArchives({ append = false } = {}) {
+  if (archiveRequest) return;
+  const more = find('[data-more-archives]');
+  const list = find('[data-archives]');
+  more.disabled = true;
+  setFeedback('[data-archives-feedback]', 'Загружаем архивы…');
+  archiveRequest = request('/api/archives' + (append ? '?before=' + nextArchive : ''));
+  try {
+    const result = await archiveRequest;
+    const rows = result.items.map(archive => {
+      const source = archive.source_id === '@manual' ? 'Ручные треды' : archive.source_id;
+      const state = archive.removed_at ? 'Удалён ' + date(archive.removed_at) : 'В хранилище';
+      const label = archive.legacy ? ' · Состав по сохранившимся связям в БД' : '';
+      return detailRow('Архив №' + archive.archive_id,
+        [source, date(archive.created_at), size(archive.size), state].join(' · ') + label, formatReviews(archive.review));
+    });
+    if (append) list.append(...rows);
+    else list.replaceChildren(...rows);
+    nextArchive = result.next_before;
+    more.hidden = nextArchive === null;
+    setFeedback('[data-archives-feedback]', list.children.length ? '' : 'Сохранённых записей об архивах пока нет.');
+  } catch (error) {
+    if (error.name !== 'AbortError') setFeedback('[data-archives-feedback]', 'Не удалось загрузить архивы.', true);
+  } finally {
+    archiveRequest = null;
+    more.disabled = false;
+  }
+}
+
 async function logout(button) {
   button.disabled = true;
   try {
@@ -921,6 +971,7 @@ document.addEventListener('click', event => {
   } else if (button.matches('[data-section]') && viewer) {
     viewer.section = button.dataset.section;
     drawSection(viewer);
+    if (viewer.section === 'history') loadDetail(viewer, { keepDraft: true }).catch(() => {});
   } else if (button.matches('[data-prev], [data-next]')) {
     navigateFile(button.matches('[data-next]') ? 1 : -1);
   } else if (button.matches('[data-remove-tag]') && viewer) {
@@ -934,7 +985,14 @@ document.addEventListener('click', event => {
     logout(button);
   } else if (button.matches('[data-refresh-status]')) {
     loadStatus();
+    if (find('[data-archive-panel]').open) loadArchives();
+  } else if (button.matches('[data-more-archives]') && nextArchive != null) {
+    loadArchives({ append: true });
   }
+});
+
+find('[data-archive-panel]').addEventListener('toggle', event => {
+  if (event.target.open) loadArchives();
 });
 
 find('[data-search]').addEventListener('input', () => {

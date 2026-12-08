@@ -1,34 +1,17 @@
-import json
 import logging
-import os
-import shutil
+import sqlite3
 import zipfile
-from contextlib import contextmanager
-from pathlib import Path
-from tempfile import mkstemp
 from urllib.parse import quote
 
-from starlette.background import BackgroundTask
-from starlette.responses import FileResponse, Response, StreamingResponse
+from anyio import CancelScope
+from blake3 import blake3
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import Response, StreamingResponse
 
-from ..retention import archive_path, original_path
-from ..storage import BLAKE3_HASH
-from .media import _filename
+from ..exporting import download_name, open_archived
 
 
 log = logging.getLogger(__name__)
-
-
-@contextmanager
-def open_archived(data_dir, record):
-    digest = record["blake3"]
-    if not BLAKE3_HASH.fullmatch(digest):
-        raise OSError("Invalid archive member")
-    with zipfile.ZipFile(archive_path(data_dir, record["archive_id"])) as archive:
-        if archive.getinfo(digest).file_size != record["size"]:
-            raise OSError("Invalid archive member size")
-        with archive.open(digest) as stream:
-            yield stream
 
 
 def archived_download(request, data_dir, record):
@@ -37,7 +20,7 @@ def archived_download(request, data_dir, record):
             pass
     except (OSError, KeyError, zipfile.BadZipFile):
         return Response(status_code=404)
-    filename = quote(_filename(record["name"], record["id"], None), safe="")
+    filename = quote(download_name(record["name"], record["id"]), safe="")
     headers = {"Content-Disposition": f"attachment; filename*=utf-8''{filename}",
                "Content-Length": str(record["size"]), "X-Content-Type-Options": "nosniff"}
     if request.method == "HEAD":
@@ -50,53 +33,41 @@ def archived_download(request, data_dir, record):
     return StreamingResponse(chunks(), headers=headers, media_type="application/octet-stream")
 
 
-def export_response(data_dir, records):
-    descriptor, filename = mkstemp(prefix="collector-export-", suffix=".zip")
-    os.close(descriptor)
-    temporary = Path(filename)
-    available = 0
-    try:
-        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=3) as output:
-            manifest = []
-            for record in records:
-                member = _add_media(data_dir, output, record)
-                available += int(member is not None)
-                metadata = {key: value for key, value in record.items() if key not in {"storage_key", "archive_id"}}
-                metadata["schema_version"] = 1
-                metadata["file"] = member
-                manifest.append(json.dumps(metadata, ensure_ascii=False, separators=(",", ":")))
-            output.writestr("manifest.jsonl", "\n".join(manifest) + "\n")
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
-    log.info("media_export items=%s files=%s bytes=%s", len(records), available, temporary.stat().st_size)
-    return FileResponse(
-        temporary, filename="collector-export.zip", media_type="application/zip",
-        background=BackgroundTask(temporary.unlink, missing_ok=True),
-    )
+class TrackedDownload:
+    def __init__(self, response, run_id, size, digest, finalize, *, temporary=None):
+        self.response = response
+        self.response.headers["X-Collector-Export-Id"] = run_id
+        self.size = size
+        self.digest = digest
+        self.finalize = finalize
+        self.temporary = temporary
 
+    async def __call__(self, scope, receive, send):
+        # Count actual body bytes, including on servers that support file offload.
+        extensions = {k: v for k, v in scope.get("extensions", {}).items() if k != "http.response.pathsend"}
+        status, sent, complete = None, 0, False
+        hasher = blake3()
 
-def _add_media(data_dir, output, record):
-    state = record["retention_state"]
-    if state == "deleted":
-        return None
-    member = f'media/{record["blake3"]}/{_filename(record["name"], record["id"], None)}'
-    if state == "original":
+        async def send_tracked(message):
+            nonlocal status, sent, complete
+            await send(message)
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            elif message["type"] == "http.response.body":
+                body = message.get("body", b"")
+                sent += len(body)
+                hasher.update(body)
+                complete = not message.get("more_body", False)
+
         try:
-            source = original_path(data_dir, record).open("rb")
-        except OSError:
-            log.warning("export_original_missing media=%s", record["id"])
-            return None
-        with source, output.open(member, "w", force_zip64=True) as target:
-            shutil.copyfileobj(source, target, length=1024 * 1024)
-    else:
-        try:
-            with open_archived(data_dir, record) as source:
-                with output.open(member, "w", force_zip64=True) as target:
-                    shutil.copyfileobj(source, target, length=1024 * 1024)
-        except (OSError, KeyError, zipfile.BadZipFile) as error:
-            if member in output.NameToInfo:
-                raise OSError("Archived file read failed") from error
-            log.warning("export_archive_missing media=%s", record["id"])
-            return None
-    return member
+            await self.response({**scope, "extensions": extensions}, receive, send_tracked)
+        finally:
+            delivered = status in (200, 206) and complete and sent == self.size and hasher.hexdigest() == self.digest
+            with CancelScope(shield=True):
+                try:
+                    await run_in_threadpool(self.finalize, delivered, sent)
+                except (OSError, sqlite3.Error):
+                    log.warning("web_export_receipt_unavailable", exc_info=True)
+                finally:
+                    if self.temporary is not None:
+                        self.temporary.unlink(missing_ok=True)

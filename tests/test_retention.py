@@ -6,12 +6,13 @@ import zipfile
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from blake3 import blake3
 
 from collector.config import Config, SourceConfig
 from collector.db import CollectorDB
-from collector.retention import Retention
+from collector.retention import Retention, archive_statistics
 from collector.schema import INITIAL_SCHEMA
 from collector.service import CollectorService
 from collector.source import Occurrence, ScanResult, ScopeConfig
@@ -99,12 +100,34 @@ class RetentionTests(unittest.IsolatedAsyncioTestCase):
         first, _ = self.media(os.urandom(900), marked=True)
         await retention.maintain("demo")
         first_archive = self.state(first)["archive_id"]
+        self.connection.execute("INSERT INTO media_review VALUES (?, 0, 1, 1)", (first,))
+        stats = archive_statistics(self.connection)["items"][0]
+        self.assertEqual(stats["review"]["irrelevant"]["count"], 1)
         second, _ = self.media(os.urandom(900), marked=True)
         await retention.maintain("demo")
         self.assertEqual(self.state(first)["retention_state"], "deleted")
         self.assertEqual(self.state(first)["size"], 900)
         self.assertFalse((self.directory / "archives" / f"{first_archive}.zip").exists())
         self.assertEqual(self.state(second)["retention_state"], "archived")
+        self.connection.execute("UPDATE media_review SET is_relevant = 1 WHERE media_id = ?", (first,))
+        stats = archive_statistics(self.connection)["items"][-1]
+        self.assertEqual(stats["archive_id"], first_archive)
+        self.assertIsNotNone(stats["removed_at"])
+        self.assertEqual(stats["review"]["irrelevant"]["count"], 1)
+
+    async def test_archive_inventory_migrates_from_database_without_reading_zip(self):
+        with closing(CollectorDB(self.directory / "old.sqlite")) as legacy:
+            with patch("collector.db.SCHEMA_VERSION", 6):
+                legacy.migrate()
+            legacy._db.execute("INSERT INTO retention_archives VALUES (1, 'demo', 'ready', 8, 1, 123)")
+            legacy._db.execute("""
+                INSERT INTO media (blake3, storage_key, size, media_type, first_saved_at, retention_state, archive_id)
+                VALUES (?, 'example', 8, 'image/png', 1, 'archived', 1)
+            """, ("a" * 64,))
+            legacy.migrate()
+            stats = archive_statistics(legacy._db)["items"][0]
+            self.assertEqual((stats["archive_id"], stats["size"], stats["legacy"]), (1, 8, 1))
+            self.assertEqual(stats["review"]["unreviewed"]["count"], 1)
 
     async def test_full_protected_source_stops_scanning_and_resumes(self):
         media_id, path = self.media(b"p" * 4096, rating=1, marked=True)

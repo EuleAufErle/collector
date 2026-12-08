@@ -4,9 +4,12 @@ import os
 import socket
 import sys
 import warnings
+from contextlib import closing
 
 from .app import create_app, read_web_settings
 from .auth import hash_key
+from ..db import CollectorDB
+from ..exporting import settle_interrupted
 from ..run_lock import run_lock
 from ..runtime import service_lock, service_log, stop_channel
 
@@ -74,6 +77,8 @@ def run_web_command(args, config_path=None, instance=None):
             ) from error
         instance.check()
         app = create_app(settings, instance=instance)
+        with closing(CollectorDB(instance.database, existing=True)) as db, db._transaction():
+            settle_interrupted(db._db, 'web')
 
         class LocalServer(uvicorn.Server):
             async def on_tick(self, counter):

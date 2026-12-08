@@ -156,13 +156,43 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get(f"/media/{second}/download")).content, b"archived")
         response = await self.client.post("/api/media/export", json={"ids": [first, second, third]})
         self.assertEqual(response.status_code, 200)
+        export_id = response.headers["x-collector-export-id"]
         with zipfile.ZipFile(io.BytesIO(response.content)) as export:
             a, b, c = map(json.loads, export.read("manifest.jsonl").splitlines())
+            self.assertEqual(json.loads(export.read("export.json"))["id"], export_id)
             self.assertTrue(a["is_relevant"])
             self.assertEqual(a["occurrences"][0]["metadata"]["board"], "po")
             self.assertEqual(export.read(a["file"]), b"first")
             self.assertEqual(export.read(b["file"]), b"archived")
             self.assertIsNone(c["file"])
+        detail = (await self.client.get(f"/api/media/{second}")).json()
+        self.assertEqual(len(detail["export_history"]), 2)
+        self.assertIn(export_id, {item["export_id"] for item in detail["export_history"]})
+        self.assertTrue(all(item["state"] == "delivered" and item["includes_file"] for item in detail["export_history"]))
+        self.assertTrue(all(item["source_archive_id"] == 1 for item in detail["export_history"]))
+        self.assertEqual((await self.client.head(f"/media/{second}/download")).status_code, 200)
+        metadata_only, = (await self.client.get(f"/api/media/{third}")).json()["export_history"]
+        self.assertFalse(metadata_only["includes_file"])
+        with closing(CollectorDB(self.database)) as db, db._transaction():
+            db._db.execute("DELETE FROM media_occurrences WHERE media_id = ?", (first,))
+            db.threads.forget_media(first)
+            self.assertIsNone(db._db.execute("SELECT media_id FROM export_media WHERE blake3 = ?",
+                                             (a["blake3"],)).fetchone()[0])
+        receipt, = (await self.client.get(f'/api/exports/{a["blake3"]}')).json()
+        self.assertEqual(receipt["export_id"], export_id)
+
+    async def test_partial_and_mismatched_downloads_are_not_confirmed(self):
+        media_id, path = self._media(b"original bytes")
+        url = f"/media/{media_id}/download"
+        ranged = await self.client.get(url, headers={"Range": "bytes=0-3"})
+        self.assertEqual(ranged.status_code, 206)
+        self.assertEqual(ranged.content, b"orig")
+        path.write_bytes(b"modified bytes")
+        changed = await self.client.get(url)
+        self.assertEqual(changed.status_code, 200)
+        history = (await self.client.get(f"/api/media/{media_id}")).json()["export_history"]
+        self.assertEqual(len(history), 2)
+        self.assertTrue(all(entry["state"] == "unconfirmed" for entry in history))
 
     async def test_storage_filter_excludes_marked_and_restore_is_idempotent(self):
         marked, _ = self._media(b"marked")

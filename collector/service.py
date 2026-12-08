@@ -6,6 +6,7 @@ import random
 from .adapters.fourchan import Imageboard
 from .config import Config, MANUAL_SOURCE_ID
 from .db import CollectorDB
+from .original_purge import process as purge_originals
 from .retention import Retention, _remove_paths, original_path
 from .source import SourceError, now_ms
 from .storage import LocalStorage
@@ -134,6 +135,7 @@ class CollectorService:
     async def _retention_loop(self) -> None:
         while True:
             async with self._storage_lock:
+                purge_originals(self.db, self.storage)
                 await self.retention.recover()
                 await self.retention.restore_pending()
                 for source_id in self.config.retention_policies:

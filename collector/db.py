@@ -6,7 +6,7 @@ from pathlib import Path
 from .config import MANUAL_SOURCE_ID
 from .manual_queue import ManualQueue
 from .schema import (
-    INITIAL_SCHEMA, RESTORATION_SCHEMA, RETENTION_SCHEMA, REVIEW_UNDO_SCHEMA,
+    EXPORT_HISTORY_SCHEMA, INITIAL_SCHEMA, RESTORATION_SCHEMA, RETENTION_SCHEMA, REVIEW_UNDO_SCHEMA,
     SCHEMA_VERSION, TELEGRAM_SCHEMA, THREAD_QUEUE_SCHEMA,
 )
 from .thread_queue import SOURCE_ENABLED, THREAD_FIELDS, THREAD_JOIN, ThreadQueue
@@ -97,8 +97,8 @@ class CollectorDB:
             if version < 0 or version > SCHEMA_VERSION:
                 raise ValueError(f"Unsupported database schema version: {version}")
             scripts = (INITIAL_SCHEMA, RETENTION_SCHEMA, RESTORATION_SCHEMA, THREAD_QUEUE_SCHEMA,
-                       REVIEW_UNDO_SCHEMA, TELEGRAM_SCHEMA)
-            for script in scripts[version:]:
+                       REVIEW_UNDO_SCHEMA, TELEGRAM_SCHEMA, EXPORT_HISTORY_SCHEMA)
+            for script in scripts[version:SCHEMA_VERSION]:
                 for statement in script.split(";"):
                     if statement.strip():
                         self._db.execute(statement)

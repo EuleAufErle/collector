@@ -7,18 +7,27 @@ import shutil
 import sqlite3
 from contextlib import closing, contextmanager
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
+from uuid import uuid4
+from zipfile import BadZipFile
 
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import JSONResponse
+from starlette.responses import FileResponse, JSONResponse
 from starlette.routing import Route
 
 from ..config import configured_policies
 from ..db import CollectorDB
+from ..exporting import (
+    add_artifact, annotations, build_zip, finish_artifact, finish_export, history,
+    records_for, start_export,
+)
+from ..retention import archive_statistics
 from ..source import now_ms
+from ..storage import BLAKE3_HASH
 from ..thread_queue import ThreadQueue
 from .media import MediaFiles
-from .export import archived_download, export_response
+from .export import TrackedDownload, archived_download
 
 
 _MAX_INTEGER = 2**63 - 1
@@ -207,6 +216,8 @@ class Catalog:
             Route("/api/media/sources", self.media_sources, methods=["GET"]),
             Route("/api/media/batch", self.batch, methods=["POST"]),
             Route("/api/media/export", self.export, methods=["POST"]),
+            Route("/api/exports/{digest}", self.export_history, methods=["GET"]),
+            Route("/api/archives", self.archives, methods=["GET"]),
             Route("/api/media/{media_id:int}", self.detail, methods=["GET"]),
             Route("/api/media/{media_id:int}/review", self.review, methods=["PUT"]),
             Route("/api/media/{media_id:int}/tags", self.tags, methods=["PUT"]),
@@ -340,27 +351,9 @@ class Catalog:
         """, (media_id,))
         item["occurrences"] = [_occurrence(record) for record in occurrences]
 
-        sessions = {}
-        for session_id, created_at, tag in conn.execute("""
-            SELECT s.id, s.created_at, t.tag FROM tag_sessions AS s
-            LEFT JOIN tag_session_items AS t ON t.session_id = s.id
-            WHERE s.media_id = ? ORDER BY s.id, t.tag COLLATE NOCASE, t.tag
-        """, (media_id,)):
-            session = sessions.setdefault(session_id, {"kind": "tags", "created_at": created_at, "tags": []})
-            if tag is not None:
-                session["tags"].append(tag)
-        latest = next(reversed(sessions), 0)
-        item["tag_session_id"] = latest
-        item["tags"] = sessions[latest]["tags"] if latest else []
-
-        history = list(reversed(sessions.values()))
-        for changed_at, is_relevant in conn.execute("""
-            SELECT changed_at, is_relevant FROM media_review_history WHERE media_id = ? ORDER BY version DESC
-        """, (media_id,)):
-            history.append({"kind": "review", "created_at": changed_at,
-                            "is_relevant": None if is_relevant is None else bool(is_relevant)})
-        history.sort(key=lambda entry: entry["created_at"], reverse=True)
-        item["history"] = history
+        item.update(annotations(conn, media_id))
+        digest = conn.execute("SELECT blake3 FROM media WHERE id = ?", (media_id,)).fetchone()[0]
+        item["export_history"] = history(conn, digest)
         return item
 
     def detail(self, request):
@@ -484,30 +477,57 @@ class Catalog:
         return await run_in_threadpool(self._export, ids)
 
     def _export(self, ids):
-        records = []
         with self._connect(snapshot=True) as conn:
-            for media_id in ids:
-                row = conn.execute("SELECT blake3, storage_key, archive_id FROM media WHERE id = ?",
-                                   (media_id,)).fetchone()
-                if row is None:
-                    continue
-                record = self._detail(conn, media_id)
-                record.update(dict(row))
-                record["occurrences"] = [dict(item) for item in conn.execute("""
-                    SELECT namespace, external_key, source_id, source_type, source_url, original_name,
-                        source_created_at, source_text, metadata_json, metadata_version, discovered_at, linked_at
-                    FROM media_occurrences WHERE media_id = ? ORDER BY id
-                """, (media_id,))]
-                for item in record["occurrences"]:
-                    item["metadata"] = json.loads(item.pop("metadata_json"))
-                records.append(record)
+            records = records_for(conn, ids)
         if not records:
             return _error("Media not found", 404)
+        with self._connect(writable=True) as conn:
+            run = start_export(conn, "web", "browser")
+        artifact = uuid4().hex
+        filename = f"collector-{run['id']}.zip"
+        temporary = None
         try:
-            return export_response(self.data_dir, records)
-        except (OSError, RuntimeError, ValueError) as error:
-            log.error('media_export_failed requested=%s error=%s', len(ids), error)
+            with NamedTemporaryFile(prefix="collector-export-", suffix=".zip", delete=False) as output:
+                temporary = Path(output.name)
+            size, digest, members = build_zip(self.data_dir, temporary, run, artifact, 1, records, self.current)
+            with self._connect(writable=True) as conn:
+                add_artifact(conn, run, artifact, 1, filename, size, digest, members)
+        except (OSError, RuntimeError, BadZipFile, sqlite3.Error) as error:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+            if self.current():
+                with self._connect(writable=True) as conn:
+                    finish_export(conn, run['id'], "failed")
+            log.error('media_export_failed export=%s requested=%s reason=%s', run['id'], len(ids), type(error).__name__)
             return _error("Unable to build export", 503)
+        full = len(members) == len(ids) and all(name for _, name in members)
+        response = FileResponse(temporary, filename=filename, media_type="application/zip")
+        return self._track_download(response, run, artifact, size, digest, full, temporary=temporary)
+
+    def _track_download(self, response, run, artifact, size, digest, full, *, temporary=None):
+        def finalize(delivered, sent):
+            if not self.current():
+                return
+            with self._connect(writable=True) as conn:
+                finish_artifact(conn, artifact, "delivered" if delivered else "unconfirmed",
+                                {"bytes_sent": sent, "confirmation": "http_response"})
+                status = ("completed" if full else "partial") if delivered else "failed"
+                finish_export(conn, run['id'], status)
+        return TrackedDownload(response, run['id'], size, digest, finalize, temporary=temporary)
+
+    def export_history(self, request):
+        digest = request.path_params["digest"]
+        if not BLAKE3_HASH.fullmatch(digest):
+            return _error("Invalid media hash")
+        with self._connect() as conn:
+            return JSONResponse(history(conn, digest))
+
+    def archives(self, request):
+        before = request.query_params.get("before")
+        if before is not None and (not re.fullmatch(r"[0-9]{1,19}", before) or not _integer(int(before), 1)):
+            return _error("Invalid archive cursor")
+        with self._connect() as conn:
+            return JSONResponse(archive_statistics(conn, int(before) if before is not None else None))
 
     def status(self, _request):
         if not self.current():
@@ -573,5 +593,14 @@ class Catalog:
     def download(self, request):
         record = self._file_record(request.path_params["media_id"])
         if record is not None and record["retention_state"] == "archived":
-            return archived_download(request, self.data_dir, record)
-        return self.files.content(request, record, download=True)
+            response = archived_download(request, self.data_dir, record)
+        else:
+            response = self.files.content(request, record, download=True)
+        if response.status_code != 200 or request.method != "GET":
+            return response
+        artifact = uuid4().hex
+        filename = f"media-{record['id']}"
+        with self._connect(writable=True) as conn:
+            run = start_export(conn, "web", "browser")
+            add_artifact(conn, run, artifact, 1, filename, record['size'], record['blake3'], [(record, filename)])
+        return self._track_download(response, run, artifact, record['size'], record['blake3'], True)

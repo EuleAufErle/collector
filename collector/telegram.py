@@ -2,6 +2,7 @@ import asyncio
 import logging
 import re
 import secrets
+import sqlite3
 from collections import deque
 
 import aiohttp
@@ -9,12 +10,15 @@ import yaml
 
 from .bot_config import POLICY_DEFAULTS, SOURCE_FIELDS, BotConfig
 from .config import MANUAL_SOURCE_ID, POLICY_FIELDS, ConfigLoader, configured_policies, read_config
+from .exporting import relevant_ids, settle_interrupted
 from .manual_queue import canonical_url, parse_thread_url, thread_key
+from .original_purge import candidates, counts, process, schedule, source_selection
 from .run_lock import run_lock
 from .runtime import service_lock
 from .service import CollectorService
 from .source import now_ms
 from .storage import LocalStorage
+from .telegram_export import send_export
 
 
 log = logging.getLogger(__name__)
@@ -34,12 +38,15 @@ HELP = """Пришлите ссылку на тред 4chan или 2ch.
 /remove ID — удалить источник
 /pause и /resume — пауза и запуск опроса обеих очередей
 /status — состояние сбора
+/export_relevant [ID, ID] — выгрузить актуальные медиа в чат
+/purge_irrelevant [ID, ID] — без архивации удалить неактуальные оригиналы
 /logs warning — десять записей указанного уровня"""
 
 
 class TelegramError(Exception):
     def __init__(self, code, retry_after=0):
         super().__init__(f'Telegram request failed ({code})')
+        self.code = code
         self.retry_after = retry_after
 
 
@@ -113,11 +120,14 @@ class TelegramBot:
         self.config = BotConfig(config_path, db, current=current)
         self.buttons = {}
         self.prompt = None
+        self.export_task = None
 
     async def api(self, method, payload):
+        params = {'data': payload, 'timeout': aiohttp.ClientTimeout(total=180, sock_connect=10)} \
+            if isinstance(payload, aiohttp.FormData) else {'json': payload}
         try:
             async with self.session.post(
-                f'https://api.telegram.org/bot{self.settings.token}/{method}', json=payload, allow_redirects=False,
+                f'https://api.telegram.org/bot{self.settings.token}/{method}', allow_redirects=False, **params,
             ) as response:
                 result = await response.json(content_type=None)
                 if response.status != 200 or not result.get('ok'):
@@ -145,6 +155,35 @@ class TelegramBot:
         return chat.get('type') == 'private' and chat.get('id') == sender.get('id') == self.settings.owner_user_id
 
     async def run(self):
+        with self.db._transaction():
+            settle_interrupted(self.db._db, 'telegram')
+        purge_worker = asyncio.create_task(self._offline_purge_loop())
+        try:
+            await self._poll()
+        finally:
+            purge_worker.cancel()
+            tasks = [purge_worker]
+            if self.export_task and not self.export_task.done():
+                self.export_task.cancel()
+                tasks.append(self.export_task)
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _offline_purge_loop(self):
+        while self.current():
+            if self.db._db.execute("""
+                SELECT 1 FROM original_purge_items WHERE state IN ('queued', 'deleting') AND next_at <= ? LIMIT 1
+            """, (now_ms(),)).fetchone():
+                try:
+                    with run_lock(service_lock(self.directory, 'collector')):
+                        storage = LocalStorage(self.directory / 'media', current=self.current)
+                        process(self.db, storage)
+                except RuntimeError:
+                    pass
+                except (OSError, sqlite3.Error):
+                    log.warning('telegram_purge_recovery_deferred')
+            await asyncio.sleep(2)
+
+    async def _poll(self):
         offset = int(self.db.control('telegram_offset') or 0)
         while self.current():
             try:
@@ -223,6 +262,12 @@ class TelegramBot:
             state += ' · Пауза включена' if self.db.paused() else ' · Опрос разрешён'
             for page in _status_pages(state, status):
                 await self.tell(page)
+        elif command in {'/export_relevant', '/purge_irrelevant'}:
+            sources = source_selection(argument, self.db._db, configured_policies(self.config.path))
+            if command == '/export_relevant':
+                await self.export_relevant(sources)
+            else:
+                await self.propose_purge(sources)
         elif command == '/threads':
             rows = self.db.manual.list()
             names = {'active': 'Отслеживается', 'gone': 'Недоступен', 'removing': 'Очищается', 'removed': 'Снят'}
@@ -320,6 +365,84 @@ class TelegramBot:
         )
         await self.tell(info, [('Применить', 'save', revision, operation, target, value)])
 
+    async def export_relevant(self, sources):
+        if self.export_task and not self.export_task.done():
+            await self.tell('Выгрузка уже идёт. Результат придёт в этот чат.')
+            return
+        ids = relevant_ids(self.db._db, sources)
+        if not ids:
+            await self.tell('Актуальных медиа в выбранных источниках нет.')
+            return
+        await self.tell(f'Готовлю выгрузку. Выбрано медиа: {len(ids)}.')
+        self.export_task = asyncio.create_task(self._export_selected(ids))
+
+    async def _export_selected(self, ids):
+        try:
+            await send_export(self, ids)
+        except (OSError, RuntimeError, sqlite3.Error, TelegramError):
+            log.warning('telegram_export_failed', exc_info=True)
+            if self.current():
+                try:
+                    await self.tell('Выгрузка прервалась. Уже доставленные ZIP и их история сохранены.')
+                except TelegramError:
+                    pass
+
+    async def send_export_document(self, path, filename, run_id, part):
+        for attempt in range(3):
+            try:
+                with path.open('rb') as stream:
+                    form = aiohttp.FormData()
+                    form.add_field('chat_id', str(self.settings.owner_user_id))
+                    form.add_field('document', stream, filename=filename, content_type='application/zip')
+                    form.add_field('caption', f'Выгрузка {run_id} · ZIP {part}')
+                    message = await self.api('sendDocument', form)
+                if (type(message['message_id']) is not int or message['chat']['id'] != self.settings.owner_user_id
+                        or not message['document']['file_id']):
+                    return None
+                return {'message_id': message['message_id'], 'chat_id': message['chat']['id'],
+                        'file_id': message['document']['file_id']}
+            except TelegramError as error:
+                if error.code == 429 and attempt < 2:
+                    await asyncio.sleep(max(1, error.retry_after))
+                    continue
+                log.warning('telegram_export_unconfirmed export=%s part=%s reason=%s', run_id, part, error.code)
+                return None
+            except (KeyError, TypeError):
+                log.warning('telegram_export_bad_receipt export=%s part=%s', run_id, part)
+                return None
+
+    async def propose_purge(self, sources):
+        items = candidates(self.db._db, sources)
+        if not items:
+            await self.tell('Неактуальных оригиналов для удаления нет.')
+            return
+        size = sum(row['size'] for row in items)
+        selection = ', '.join(sources) if sources else 'все источники'
+        await self.tell(
+            f'Удалить без архивации {len(items)} оригиналов ({size / 1024**2:.2f} МиБ)?\n'
+            f'Источники · {selection}\nСохранятся метаданные и история выгрузок.',
+            [('Удалить оригиналы', 'confirm_media_purge', sources, items, now_ms() + 5 * 60_000)],
+        )
+
+    async def purge_result(self, batch):
+        try:
+            with run_lock(service_lock(self.directory, 'collector')):
+                storage = LocalStorage(self.directory / 'media', current=self.current)
+                while self.current():
+                    before = counts(self.db._db, batch)[2]
+                    process(self.db, storage, batch=batch)
+                    remaining = counts(self.db._db, batch)[2]
+                    if not remaining or remaining == before:
+                        break
+                    await asyncio.sleep(0)
+        except RuntimeError:
+            # The running collector owns storage changes and processes the same queue.
+            pass
+        removed, skipped, pending, size = counts(self.db._db, batch)
+        await self.tell(f'Удалено оригиналов: {removed} ({size / 1024**2:.2f} МиБ). '
+                        f'Пропущено: {skipped}. В очереди: {pending}.',
+                        [('Проверить результат', 'media_purge_status', batch)] if pending else [])
+
     async def callback(self, action, *arguments):
         if action == 'rewatch':
             await self.watch(arguments[0], confirm=True)
@@ -341,6 +464,18 @@ class TelegramBot:
         elif action == 'remove_menu':
             target, revision = arguments
             await self.propose(revision, 'remove', target, None)
+        elif action == 'confirm_media_purge':
+            sources, items, expires = arguments
+            if now_ms() > expires:
+                await self.tell('Подтверждение истекло. Выполните команду заново.')
+                return
+            batch, accepted = schedule(self.db, sources, items)
+            if accepted:
+                await self.purge_result(batch)
+            else:
+                await self.tell('Эти файлы уже удалены или обрабатываются.')
+        elif action == 'media_purge_status':
+            await self.purge_result(arguments[0])
         elif action == 'save':
             revision, operation, target, value = arguments
             digest = self.config.save(revision, operation, target, value)

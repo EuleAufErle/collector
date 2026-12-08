@@ -1,15 +1,22 @@
 import asyncio
 import importlib.util
+import json
 import unittest
+import zipfile
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from blake3 import blake3
 
 from collector.adapters.fourchan import FourChan
 from collector.bot_config import BotConfig
 from collector.config import Config, MANUAL_SOURCE_ID, ManualConfig, SourceConfig, TelegramConfig, read_config
 from collector.db import CollectorDB
+from collector.exporting import history
 from collector.manual_queue import parse_thread_url
+from collector.retention import Retention
 from collector.service import CollectorService
 from collector.source import MediaStream, Occurrence, ScanResult, ScopeConfig, now_ms
 from collector.storage import LocalStorage
@@ -43,6 +50,105 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         await self.storage.init()
         self.yaml = self.root / 'collector.yaml'
         self.yaml.write_text('# keep me\nsources:\n  - id: regular\n    type: 4chan\n    boards: [b]\n', encoding='utf-8')
+
+    def _media(self, content, owner, rating, other_owner=None):
+        digest = blake3(content).hexdigest()
+        key = f'blake3/{digest[:2]}/{digest}'
+        path = self.storage.media_dir / key
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(content)
+        connection = self.db._db
+        media_id = connection.execute("""
+            INSERT INTO media (blake3, storage_key, size, media_type, first_saved_at, owner_source_id)
+            VALUES (?, ?, ?, 'image/png', 1, ?)
+        """, (digest, key, len(content), owner)).lastrowid
+        if rating is not None:
+            connection.execute('INSERT INTO media_review VALUES (?, ?, 1, 1)', (media_id, rating))
+        if other_owner:
+            connection.execute("""
+                INSERT INTO media_occurrences (namespace, external_key, source_id, source_type, locator_json,
+                    metadata_json, metadata_version, discovered_at, media_id)
+                VALUES ('4chan', ?, ?, '4chan', '{}', '{}', 1, 1, ?)
+            """, (digest, other_owner, media_id))
+        return media_id, path, digest
+
+    async def test_purge_selected_sources_rechecks_rating_and_never_modifies_archives(self):
+        files = {
+            'regular': self._media(b'original', 'regular', 0),
+            'manual': self._media(b'manual', '@manual', 0),
+            'changed': self._media(b'changed', 'regular', 0),
+            'shared': self._media(b'shared', 'regular', 0, 'other'),
+            'outside': self._media(b'outside', 'other', 0),
+            'unreviewed': self._media(b'unreviewed', 'regular', None),
+            'archive': self._media(b'archive', 'regular', 0),
+        }
+        retention = Retention(self.db, self.storage, read_config(self.yaml, None))
+        archive_row = self.db._db.execute('SELECT * FROM media WHERE id = ?', (files['archive'][0],)).fetchone()
+        await retention._archive('regular', [archive_row])
+        archive, = (self.root / 'archives').glob('*.zip')
+        before = archive.read_bytes()
+        bot = TelegramBot(None, self.db, self.yaml, self.root, TelegramConfig('test-only', 12))
+        messages = []
+
+        async def transport(method, payload):
+            if method == 'sendMessage':
+                messages.append(payload)
+
+        bot.api = transport
+        await bot.message('/purge_irrelevant regular, @manual', [])
+        self.assertIn('3 оригиналов', messages[-1]['text'])
+        self.assertTrue(files['regular'][1].exists())
+        button = messages[-1]['reply_markup']['inline_keyboard'][0][0]['callback_data']
+        self.db._db.execute("UPDATE media_review SET is_relevant = 1, version = 2 WHERE media_id = ?", (files['changed'][0],))
+        await bot.callback(*bot.buttons.pop(button))
+        self.assertIn('Удалено оригиналов: 2', messages[-1]['text'])
+        for label in ('regular', 'manual'):
+            media_id, path, _ = files[label]
+            self.assertFalse(path.exists())
+            self.assertEqual(self.db._db.execute('SELECT retention_state FROM media WHERE id = ?', (media_id,)).fetchone()[0], 'deleted')
+        for label in ('changed', 'shared', 'outside', 'unreviewed'):
+            self.assertTrue(files[label][1].exists(), label)
+        self.assertEqual(archive.read_bytes(), before)
+        await bot.message('/purge_irrelevant', [])
+        self.assertIn('2 оригиналов', messages[-1]['text'])
+
+    async def test_export_selected_sources_records_only_confirmed_telegram_documents(self):
+        original = self._media(b'first file', 'regular', 1)
+        archived = self._media(b'archived', '@manual', 1)
+        outside = self._media(b'outside', 'outside', 1)
+        self._media(b'irrelevant', '@manual', 0)
+        retention = Retention(self.db, self.storage, read_config(self.yaml, None))
+        item = self.db._db.execute('SELECT * FROM media WHERE id = ?', (archived[0],)).fetchone()
+        await retention._archive('@manual', [item])
+        bot = TelegramBot(None, self.db, self.yaml, self.root, TelegramConfig('test-only', 12))
+        documents = []
+        messages = []
+
+        async def tell(text, actions=()):
+            messages.append(text)
+
+        async def doc(path, filename, run_id, part):
+            with zipfile.ZipFile(path) as export:
+                entry, = map(json.loads, export.read('manifest.jsonl').splitlines())
+                documents.append((filename, entry, export.read(entry['file'])))
+            return {'chat_id': 12, 'message_id': 32, 'file_id': 'receipt'} if part == 1 else None
+
+        bot.tell = tell
+        bot.send_export_document = doc
+        with patch('collector.telegram_export.DOCUMENT_LIMIT', 6000):
+            await bot.message('/export_relevant regular @manual', [])
+            await asyncio.wait_for(bot.export_task, 8)
+        self.assertEqual([item[2] for item in documents], [b'first file', b'archived'])
+        self.assertTrue(original[1].exists())
+        self.assertTrue(outside[1].exists())
+        delivered, = history(self.db._db, original[2])
+        retriable, = history(self.db._db, archived[2])
+        self.assertEqual(delivered['receipt']['message_id'], 32)
+        self.assertEqual(delivered['state'], 'delivered')
+        self.assertEqual(retriable['state'], 'unconfirmed')
+        self.assertEqual(retriable['source_archive_id'], 1)
+        self.assertEqual(delivered['export_id'], retriable['export_id'])
+        self.assertIn('Файлы: 1 из 2', messages[-1])
 
     def test_canonical_urls_support_fragments_and_validate_the_domain(self):
         self.assertEqual(parse_thread_url('https://boards.4chan.org/biz/thread/00052/example#p990'), ('4chan', 'biz', 52))

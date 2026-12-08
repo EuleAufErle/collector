@@ -12,6 +12,7 @@ from PIL import Image, ImageOps
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import FileResponse, JSONResponse
 
+from ..exporting import download_name
 from ..storage import BINARY_MEDIA_TYPE, BLAKE3_HASH
 
 
@@ -28,7 +29,6 @@ _IMAGE_FORMATS = {
     "image/webp": "WEBP", "image/avif": "AVIF",
 }
 _MP4_BRANDS = {b"isom", b"iso2", b"iso4", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"M4V "}
-_WINDOWS_DEVICE_NAMES = re.compile(r"(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)", re.IGNORECASE)
 
 
 def find_ffmpeg():
@@ -63,19 +63,6 @@ def _media_type(header):
             if brands & _MP4_BRANDS:
                 return "video/mp4"
     return None
-
-
-def _filename(name, media_id, media_type):
-    component = (name or "").replace("\\", "/").rsplit("/", 1)[-1]
-    clean = "".join(char if char.isprintable() and char not in '<>:"|?*' else "_" for char in component)
-    clean = clean[:180].strip(" .")
-    if not clean:
-        clean = f"media-{media_id}"
-    if _WINDOWS_DEVICE_NAMES.match(clean):
-        clean = "_" + clean
-    if media_type is None and clean.lower().endswith((".htm", ".html", ".svg", ".js", ".xml", ".exe", ".cmd")):
-        clean += ".bin"
-    return clean
 
 
 def _file_response(request, path, info, media_type, filename=None):
@@ -136,7 +123,7 @@ class MediaFiles:
         path, info, media_type = original
         if not download and media_type is None:
             return JSONResponse({"error": "This file is available for download"}, 415)
-        filename = _filename(media["name"], media["id"], media_type) if download else None
+        filename = download_name(media["name"], media["id"], media_type) if download else None
         return _file_response(request, path, info, media_type or BINARY_MEDIA_TYPE, filename)
 
     def _cached(self, path):

@@ -1,4 +1,4 @@
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 INITIAL_SCHEMA = """
   CREATE TABLE scan_scopes (
@@ -218,4 +218,77 @@ TELEGRAM_SCHEMA = """
   CREATE INDEX manual_threads_due ON manual_threads (next_at) WHERE state = 'active';
   CREATE TABLE collector_controls (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
   CREATE TABLE source_cleanup (source_id TEXT PRIMARY KEY) STRICT;
+"""
+
+EXPORT_HISTORY_SCHEMA = """
+  CREATE TABLE archive_inventory (
+    archive_id INTEGER PRIMARY KEY,
+    source_id TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    removed_at INTEGER,
+    legacy INTEGER NOT NULL DEFAULT 0 CHECK (legacy IN (0, 1))
+  ) STRICT;
+
+  CREATE TABLE archive_inventory_items (
+    archive_id INTEGER NOT NULL REFERENCES archive_inventory(archive_id),
+    blake3 TEXT NOT NULL,
+    media_id INTEGER REFERENCES media(id) ON DELETE SET NULL,
+    last_rating INTEGER CHECK (last_rating IN (0, 1)),
+    PRIMARY KEY (archive_id, blake3)
+  ) STRICT;
+  CREATE INDEX archive_inventory_media ON archive_inventory_items(media_id);
+
+  INSERT INTO archive_inventory (archive_id, source_id, size, created_at, legacy)
+  SELECT id, source_id, size, created_at, 1 FROM retention_archives WHERE state IN ('ready', 'purging');
+
+  INSERT INTO archive_inventory_items (archive_id, blake3, media_id, last_rating)
+  SELECT a.archive_id, m.blake3, m.id, r.is_relevant
+  FROM archive_inventory a JOIN media m ON m.archive_id = a.archive_id
+  LEFT JOIN media_review r ON r.media_id = m.id;
+
+  CREATE TABLE export_runs (
+    id TEXT PRIMARY KEY,
+    destination TEXT NOT NULL CHECK (destination IN ('web', 'telegram', 'cold')),
+    target TEXT NOT NULL,
+    requested_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    state TEXT NOT NULL CHECK (state IN ('preparing', 'completed', 'partial', 'failed'))
+  ) STRICT;
+  CREATE TABLE export_artifacts (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES export_runs(id),
+    part INTEGER NOT NULL,
+    filename TEXT NOT NULL,
+    size INTEGER,
+    blake3 TEXT,
+    state TEXT NOT NULL CHECK (state IN ('prepared', 'delivered', 'failed', 'unconfirmed')),
+    completed_at INTEGER,
+    receipt_json TEXT CHECK (json_valid(receipt_json)),
+    UNIQUE (run_id, part)
+  ) STRICT;
+  CREATE TABLE export_media (
+    artifact_id TEXT NOT NULL REFERENCES export_artifacts(id),
+    blake3 TEXT NOT NULL,
+    media_id INTEGER REFERENCES media(id) ON DELETE SET NULL,
+    includes_file INTEGER NOT NULL CHECK (includes_file IN (0, 1)),
+    source_archive_id INTEGER,
+    PRIMARY KEY (artifact_id, blake3)
+  ) STRICT;
+  CREATE INDEX export_media_hash ON export_media(blake3);
+  CREATE INDEX export_media_media_id ON export_media(media_id);
+
+  CREATE TABLE original_purge_items (
+    batch_id TEXT NOT NULL,
+    blake3 TEXT NOT NULL,
+    media_id INTEGER REFERENCES media(id) ON DELETE SET NULL,
+    review_version INTEGER NOT NULL,
+    sources_json TEXT CHECK (json_valid(sources_json)),
+    state TEXT NOT NULL CHECK (state IN ('queued', 'deleting', 'deleted', 'skipped')),
+    next_at INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    PRIMARY KEY (batch_id, blake3)
+  ) STRICT;
+  CREATE INDEX original_purge_due ON original_purge_items(next_at) WHERE state IN ('queued', 'deleting');
+  CREATE UNIQUE INDEX original_purge_active ON original_purge_items(media_id) WHERE state IN ('queued', 'deleting');
 """

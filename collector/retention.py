@@ -169,6 +169,32 @@ def usage_rows(connection, policies=None):
     return sorted(rows.values(), key=lambda row: (row['source_id'] is None, row['source_id'] or ''))
 
 
+def archive_statistics(connection, before=None, *, limit=30):
+    rows = connection.execute("""
+        WITH page AS (
+            SELECT * FROM archive_inventory WHERE (? IS NULL OR archive_id < ?)
+            ORDER BY archive_id DESC LIMIT ?
+        ), ratings AS (
+            SELECT i.archive_id,
+                CASE WHEN page.removed_at IS NOT NULL OR r.media_id IS NULL
+                     THEN i.last_rating ELSE r.is_relevant END AS rating
+            FROM page JOIN archive_inventory_items i USING (archive_id)
+            LEFT JOIN media_review r ON r.media_id = i.media_id
+        )
+        SELECT a.*, count(*) FILTER (WHERE r.rating = 1) AS relevant,
+            count(*) FILTER (WHERE r.rating = 0) AS irrelevant,
+            count(r.archive_id) FILTER (WHERE r.rating IS NULL) AS unreviewed
+        FROM page a LEFT JOIN ratings r USING (archive_id)
+        GROUP BY a.archive_id ORDER BY a.archive_id DESC
+    """, (before, before, limit + 1)).fetchall()
+    items = []
+    for row in rows[:limit]:
+        item = dict(row)
+        item['review'] = review_breakdown(*(item.pop(key) for key in ('relevant', 'irrelevant', 'unreviewed')))
+        items.append(item)
+    return {'items': items, 'next_before': items[-1]['archive_id'] if len(rows) > limit else None}
+
+
 class Retention:
     def __init__(self, db, storage, config):
         self.storage = storage
@@ -191,6 +217,18 @@ class Retention:
 
     def _members(self, archive_id):
         return self.connection.execute('SELECT * FROM media WHERE archive_id = ?', (archive_id,)).fetchall()
+
+    def _record_archive_inventory(self, archive_id):
+        added = self.connection.execute("""
+            INSERT OR IGNORE INTO archive_inventory (archive_id, source_id, size, created_at)
+            SELECT id, source_id, size, created_at FROM retention_archives WHERE id = ?
+        """, (archive_id,)).rowcount
+        if added:
+            self.connection.execute("""
+                INSERT INTO archive_inventory_items (archive_id, blake3, media_id, last_rating)
+                SELECT m.archive_id, m.blake3, m.id, r.is_relevant
+                FROM media m LEFT JOIN media_review r ON r.media_id = m.id WHERE m.archive_id = ?
+            """, (archive_id,))
 
     def _protected(self, archive_id):
         return self.config.protect_relevant and self.connection.execute("""
@@ -245,6 +283,8 @@ class Retention:
             SELECT m.*, r.is_relevant FROM media m LEFT JOIN media_review r ON r.media_id = m.id
             WHERE m.owner_source_id = ? AND m.retention_state = 'original' AND m.archive_id IS NULL
                 AND NOT {THREAD_PURGE_PENDING}
+                AND NOT EXISTS (SELECT 1 FROM original_purge_items p WHERE p.media_id = m.id
+                                AND p.state IN ('queued', 'deleting'))
                 AND (? = 0 OR r.is_relevant IS NOT 1)
             ORDER BY (m.deletion_requested_at IS NULL),
                 CASE r.is_relevant WHEN 0 THEN 0 WHEN 1 THEN 2 ELSE 1 END,
@@ -291,6 +331,7 @@ class Retention:
                     UPDATE media SET retention_state = 'archived', retention_changed_at = ?, deletion_requested_at = NULL
                     WHERE archive_id = ?
                 """, (now_ms(), archive_id))
+                self._record_archive_inventory(archive_id)
         if invalid:
             await self._discard(archive_id)
             return
@@ -304,6 +345,7 @@ class Retention:
             if path.exists() and (self._protected(archive_id) or self._has_restore(archive_id)):
                 self.connection.execute("UPDATE retention_archives SET state = 'ready' WHERE id = ?", (archive_id,))
                 return False
+            self._record_archive_inventory(archive_id)
             self.connection.execute("UPDATE retention_archives SET state = 'purging' WHERE id = ?", (archive_id,))
         # Keep the rating stable across the unlink. The committed purging state
         # makes this recoverable if the process exits before SQLite commits.
@@ -323,6 +365,12 @@ class Retention:
                 UPDATE media SET archive_id = NULL, retention_state = 'deleted', retention_changed_at = ?
                 WHERE archive_id = ?
             """, (now_ms(), archive_id))
+            self.connection.execute("""
+                UPDATE archive_inventory_items
+                SET last_rating = (SELECT is_relevant FROM media_review WHERE media_id = archive_inventory_items.media_id)
+                WHERE archive_id = ? AND media_id IS NOT NULL
+            """, (archive_id,))
+            self.connection.execute('UPDATE archive_inventory SET removed_at = ? WHERE archive_id = ?', (now_ms(), archive_id))
             self.connection.execute('DELETE FROM retention_archives WHERE id = ?', (archive_id,))
         log.info('archive_purged archive=%s', archive_id)
         return True

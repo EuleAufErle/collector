@@ -97,6 +97,16 @@ class ThreadQueue:
         self.db.executemany("DELETE FROM media_occurrences WHERE id = ?", occurrence_ids)
 
     def forget_media(self, media_id):
+        self.db.execute("""
+            DELETE FROM export_media WHERE media_id = ? AND artifact_id IN (
+                SELECT id FROM export_artifacts WHERE state IN ('failed', 'unconfirmed')
+            )
+        """, (media_id,))
+        self.db.execute("""
+            UPDATE archive_inventory_items
+            SET last_rating = (SELECT is_relevant FROM media_review WHERE media_id = ?)
+            WHERE media_id = ? AND archive_id IN (SELECT archive_id FROM archive_inventory WHERE removed_at IS NULL)
+        """, (media_id, media_id))
         self.db.execute("DELETE FROM media_restores WHERE media_id = ?", (media_id,))
         self.db.execute("DELETE FROM media_review_history WHERE media_id = ?", (media_id,))
         self.db.execute("DELETE FROM media_review WHERE media_id = ?", (media_id,))
