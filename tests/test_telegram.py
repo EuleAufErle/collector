@@ -268,6 +268,84 @@ class TelegramTests(unittest.IsolatedAsyncioTestCase):
         settings.save(changed, 'remove', 'regular')
         self.assertEqual(read_config(self.yaml, None).sources, {})
 
+    @unittest.skipUnless(importlib.util.find_spec('ruamel'), 'Telegram YAML extra required')
+    async def test_source_forms_create_edit_and_change_type(self):
+        bot = TelegramBot(None, self.db, self.yaml, self.root, TelegramConfig('test-only', 12))
+        sent = []
+        sender = {'id': 12}
+        chat = {'id': 12, 'type': 'private'}
+
+        async def api(method, payload):
+            if method == 'sendMessage':
+                sent.append(payload)
+
+        def buttons():
+            return {row[0]['text']: row[0]['callback_data']
+                    for row in sent[-1]['reply_markup']['inline_keyboard']}
+
+        async def click(label):
+            await bot.dispatch({'callback_query': {'id': 'test', 'data': buttons()[label],
+                                                   'from': sender, 'message': {'chat': chat}}})
+
+        async def send(text):
+            await bot.dispatch({'message': {'from': sender, 'chat': chat, 'text': text}})
+
+        async def enter(field, value):
+            await click(field)
+            await send(value)
+
+        def source(source_id):
+            data, _ = bot.config.read()
+            return next(entry for entry in data['sources'] if entry['id'] == source_id)
+
+        with patch.object(bot, 'api', new=api):
+            await send('/sources')
+            await click('Добавить источник')
+            self.assertEqual(set(buttons()), {'4chan', '2ch', 'rule34', 'e621'})
+            await click('e621')
+            await send('art-feed')
+            await click('Сохранить')
+            self.assertIn('requires at least one tag or artist', sent[-1]['text'])
+            self.assertNotIn('art-feed', read_config(self.yaml, None).sources)
+            await enter('tags', 'scenery, landscape')
+            await enter('artists', '["artist_a", "artist_b"]')
+            await enter('start_date', '2025-01-01')
+            await click('Сохранить')
+            entry = source('art-feed')
+            self.assertEqual((entry['tags'], entry['artists']), (['scenery', 'landscape'], ['artist_a', 'artist_b']))
+            configured = read_config(self.yaml, None)
+            scope = next(scope for scope in configured.scopes if scope.source_id == 'art-feed')
+            self.assertEqual(scope.start_at_ms, 1_735_689_600_000)
+
+            await send('/source art-feed')
+            await enter('artists', 'artist_c, artist_d')
+            await click('Применить')
+            await send('/set art-feed start_date -')
+            await click('Применить')
+            self.assertEqual(source('art-feed')['artists'], ['artist_c', 'artist_d'])
+            self.assertIsNone(source('art-feed')['start_date'])
+
+            self.db.sync_scopes(configured.scopes, 1)
+            row = {'source_id': 'regular', 'scope_key': 'b'}
+            self.db.commit_scan(row, [Occurrence('pending', {})], None, 100, 100, 1)
+            _, downloaded, _ = self._media(b'keep after replacement', 'regular', None)
+            await send('/source regular')
+            await click('Тип источника')
+            self.assertEqual(set(buttons()), {'4chan', '2ch', 'rule34', 'e621'})
+            await click('rule34')
+            await send('adult-feed')
+            self.assertIn('очистит его очередь', sent[-1]['text'])
+            await enter('artists', 'artist_a')
+            await enter('user_id', '123')
+            await click('Сохранить')
+
+        self.assertEqual(source('adult-feed')['type'], 'rule34')
+        self.assertEqual(source('adult-feed')['user_id'], 123)
+        self.assertNotIn('regular', read_config(self.yaml, None).sources)
+        self.assertEqual(self.db.status(1)['queue']['waiting'], 0)
+        self.assertTrue(downloaded.is_file())
+        self.assertIn('# keep me', self.yaml.read_text(encoding='utf-8'))
+
     def test_logs_are_combined_chronologically_by_exact_level(self):
         logs = self.root / 'logs'
         logs.mkdir()

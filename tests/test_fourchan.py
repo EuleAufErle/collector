@@ -101,6 +101,27 @@ class FourChanTest(unittest.IsolatedAsyncioTestCase):
             now=lambda: self.now,
         )
 
+    async def test_start_date_uses_thread_opener_and_manual_thread_stays_explicit(self):
+        cutoff = 1_700_000_000
+        adapter = FourChan({"boards": ["po"], "start_at_ms": cutoff * 1000}, self.http, now=lambda: 0)
+        old = {**attachment(44, 4_400), "time": cutoff - 1}
+        new = attachment(42, 4_200)
+        recent_reply = {**attachment(45, 4_500), "time": cutoff + 5}
+        self.http.responses.extend([
+            catalog({"no": 44, "time": cutoff - 1}, {"no": 42, "time": cutoff}),
+            snapshot(new, recent_reply),
+            snapshot(old, recent_reply),
+        ])
+        first = await adapter.scan("po", None)
+        self.assertEqual(list(first.cursor["threads"]), ["42"])
+        result = await adapter.scan("po", first.cursor)
+        self.assertEqual(len(result.occurrences), 2)
+        self.assertTrue(all(item.metadata["threadCreatedAt"] == cutoff * 1000 for item in result.occurrences))
+        manual = await adapter.scan_thread("po", 44, None, timeout_s=2)
+        self.assertEqual(len(manual.occurrences), 2)
+        self.assertEqual(manual.occurrences[-1].metadata["threadCreatedAt"], (cutoff - 1) * 1000)
+        self.assertEqual(self.http.requests[0][0], CATALOG)
+
     async def test_discovers_board_and_attachment_with_post_metadata(self):
         self.http.responses.extend([
             listing(),

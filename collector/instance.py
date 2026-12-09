@@ -10,7 +10,7 @@ DATABASE = 'collector.sqlite'
 MARKER = '.instance-id'
 _LOCAL_NAMES = (
     DATABASE, MARKER, 'media', 'archives', 'web-previews', 'logs',
-    'web-sessions.sqlite', '.run-lock.sqlite', '.web-lock.sqlite', '.telegram-lock.sqlite',
+    'web-sessions.sqlite', '.run-lock.sqlite', '.web-lock.sqlite', '.telegram-lock.sqlite', '.launcher-lock.sqlite',
 )
 
 

@@ -95,8 +95,11 @@ function size(bytes) {
   return numbers.format(bytes) + ' ' + units[index];
 }
 
-function source(type, board) {
+const booruTypes = new Set(['rule34', 'e621']);
+
+function source(type, board, sourceId) {
   if (board) return [type, '/' + board + '/'].filter(Boolean).join(' · ');
+  if (booruTypes.has(type) && sourceId) return type + ' · ' + sourceId;
   return type || '';
 }
 
@@ -119,6 +122,9 @@ function updateBoards(entries) {
     if (item.board && item.source_type) {
       const key = item.source_type + ':' + item.board;
       boards.set(key, source(item.source_type, item.board));
+    } else if (booruTypes.has(item.source_type) && item.source_id) {
+      const key = item.source_type + '::' + item.source_id;
+      boards.set(key, source(item.source_type, null, item.source_id));
     }
   }
   const select = find('[data-board]');
@@ -138,7 +144,7 @@ function card(file) {
   tile.dataset.marked = String(Boolean(file.deletion_requested_at));
   tile.querySelector('strong').textContent = filename(file);
   tile.querySelector('small').textContent = [
-    source(file.source_type, file.board), date(file.first_saved_at), retentionLabel(file),
+    source(file.source_type, file.board, file.source_id), date(file.first_saved_at), retentionLabel(file),
   ].filter(Boolean).join(' · ');
 
   const marker = tile.querySelector('.cp-dot');
@@ -289,11 +295,12 @@ async function loadGallery(append = false) {
     galleryMessage('Загружаем галерею…');
   }
   const params = new URLSearchParams({ limit: '24' });
-  const [sourceType, board] = find('[data-board]').value.split(':', 2);
+  const [sourceType, board, sourceId] = find('[data-board]').value.split(':', 3);
   for (const [name, value] of Object.entries({
     q: find('[data-search]').value.trim(),
     board,
     source_type: sourceType,
+    source_id: sourceId,
     kind: find('[data-kind]').value,
     storage: find('[data-storage]').value,
     review: gallery.review,
@@ -435,7 +442,7 @@ function safeExternalURL(value) {
 
 function publication(post) {
   const row = detailRow(
-    source(post.source_type, post.board) || 'Источник',
+    source(post.source_type, post.board, post.source_id) || 'Источник',
     [
       post.thread ? 'Тред ' + post.thread : '',
       post.post ? 'Пост ' + post.post : '',
@@ -443,6 +450,12 @@ function publication(post) {
     ].filter(Boolean).join(' · '),
     post.source_text,
   );
+  if (post.artists?.length) row.append(el('p', 'Авторы · ' + post.artists.join(', ')));
+  if (post.tags?.length) {
+    const tags = el('details');
+    tags.append(el('summary', 'Теги площадки'), el('p', post.tags.join(', ')));
+    row.append(tags);
+  }
   const url = safeExternalURL(post.source_url);
   if (url) {
     const link = el('a', 'Открыть публикацию');
@@ -507,7 +520,7 @@ function drawViewer(view) {
   const file = view.file;
   find('[data-filename]').textContent = file ? filename(file) : '';
   find('[data-filemeta]').textContent = file ? [
-    size(file.size), source(file.source_type, file.board), date(file.first_saved_at), retentionLabel(file),
+    size(file.size), source(file.source_type, file.board, file.source_id), date(file.first_saved_at), retentionLabel(file),
   ].filter(Boolean).join(' · ') : '';
   const download = find('[data-download]');
   download.hidden = !file || file.retention_state === 'deleted';
@@ -798,19 +811,22 @@ function drawStatus(status) {
     formatReviews(quota.review),
   )));
   const scopes = status.scopes || [];
-  updateBoards(scopes.filter(scope => ['4chan', '2ch'].includes(scope.sourceType)).map(scope => ({
-    board: scope.scopeKey, source_type: scope.sourceType,
+  updateBoards(scopes.map(scope => ({
+    board: booruTypes.has(scope.sourceType) ? null : scope.scopeKey,
+    source_type: scope.sourceType, source_id: scope.sourceId,
   })));
   const scopeList = find('[data-scopes]');
   scopeList.hidden = scopes.length === 0;
   scopeList.replaceChildren(...scopes.map(scope => {
     const row = el('div', undefined, 'cp-source-row');
     const lastScan = date(scope.lastSuccessAt);
-    const details = [lastScan ? 'Последний опрос · ' + lastScan : '', scope.lastError].filter(Boolean);
+    const details = [scope.startAt == null ? '' : 'С ' + new Date(scope.startAt).toISOString().slice(0, 10),
+      lastScan ? 'Последний опрос · ' + lastScan : '', scope.lastError].filter(Boolean);
     const [label, state] = scopeStatus(scope, pauses);
     const badge = el('span', label, 'cp-status');
     badge.dataset.state = state;
-    row.append(detailRow(source(scope.sourceType || scope.sourceId, scope.scopeKey), details.join(' · ')), badge);
+    const board = booruTypes.has(scope.sourceType) ? null : scope.scopeKey;
+    row.append(detailRow(source(scope.sourceType || scope.sourceId, board, scope.sourceId), details.join(' · ')), badge);
     return row;
   }));
   find('[data-queue-errors]').replaceChildren(...(status.errors || []).map(error => {

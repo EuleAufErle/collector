@@ -36,7 +36,9 @@ log = logging.getLogger(__name__)
 _CURSOR = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _PAGE_COLUMNS = """
     m.id, m.media_type, m.size, m.first_saved_at, o.original_name AS name,
-    o.source_type, json_extract(o.metadata_json, '$.board') AS board,
+    o.source_type, o.source_id, json_extract(o.metadata_json, '$.board') AS board,
+    CASE WHEN json_type(o.metadata_json, '$.artists') = 'array'
+         THEN json_extract(o.metadata_json, '$.artists') END AS artist_tags,
     json_extract(o.metadata_json, '$.thread') AS thread,
     coalesce(nullif(json_extract(o.metadata_json, '$.threadTitle'), ''), (
         SELECT coalesce(nullif(json_extract(t.metadata_json, '$.threadTitle'), ''),
@@ -63,6 +65,7 @@ _PAGE_FROM = """
         WHERE first.media_id = m.id
           AND (:board IS NULL OR json_extract(first.metadata_json, '$.board') = :board)
           AND (:source_type IS NULL OR first.source_type = :source_type)
+          AND (:source_id IS NULL OR first.source_id = :source_id)
         ORDER BY first.id LIMIT 1
     )
 """
@@ -93,6 +96,10 @@ def _cursor_decode(cursor):
     return pair
 
 
+def _metadata_tags(value):
+    return [tag for tag in value if isinstance(tag, str)] if isinstance(value, list) else []
+
+
 def _item(row):
     item = dict(row)
     item["name"] = item["name"] or f"media-{item['id']}"
@@ -100,6 +107,7 @@ def _item(row):
     item["thread"] = _metadata_value(item["thread"])
     title = item["thread_title"]
     item["thread_title"] = (" ".join(title.split())[:160] or None) if isinstance(title, str) else None
+    item["artist_tags"] = _metadata_tags(json.loads(item["artist_tags"])) if isinstance(item["artist_tags"], str) else []
     if item["is_relevant"] is not None:
         item["is_relevant"] = bool(item["is_relevant"])
     return item
@@ -132,6 +140,8 @@ def _occurrence(row):
     item["board"] = metadata.get("board") if isinstance(metadata.get("board"), str) else None
     item["thread"] = _metadata_value(metadata.get("thread"))
     item["post"] = _metadata_value(metadata.get("post"))
+    item["tags"] = _metadata_tags(metadata.get("tags"))
+    item["artists"] = _metadata_tags(metadata.get("artists"))
     return item
 
 
@@ -250,10 +260,11 @@ class Catalog:
     def media_sources(self, _request):
         with self._connect() as conn:
             rows = conn.execute("""
-                SELECT o.source_type, json_extract(o.metadata_json, '$.board') AS board
+                SELECT o.source_type, json_extract(o.metadata_json, '$.board') AS board,
+                    CASE WHEN o.source_type IN ('rule34', 'e621') THEN o.source_id END AS source_id
                 FROM media_occurrences o JOIN media m ON m.id = o.media_id
                 WHERE m.retention_state = 'original' AND m.deletion_requested_at IS NULL
-                GROUP BY o.source_type, board ORDER BY o.source_type, board
+                GROUP BY o.source_type, board, 3 ORDER BY o.source_type, board, 3
             """).fetchall()
         return JSONResponse([dict(row) for row in rows])
 
@@ -261,6 +272,7 @@ class Catalog:
         params = request.query_params
         q, board = params.get("q", "").strip(), params.get("board", "").strip()
         source_type, storage = params.get("source_type", ""), params.get("storage", "")
+        source_id = params.get("source_id", "")
         kind, review = params.get("kind", ""), params.get("review", "")
         order = params.get("order", "newest")
         limit_value = params.get("limit", "48")
@@ -275,17 +287,19 @@ class Catalog:
             "", "marked", "archived", "deleted",
         }:
             return _error("Invalid source type or storage filter")
+        if source_id and not re.fullmatch(r"(?:[A-Za-z0-9_-]{1,64}|@manual)", source_id):
+            return _error("Invalid source ID")
 
         limit = int(limit_value)
         states = {"": "original", "marked": "original", "archived": "archived", "deleted": "deleted"}
-        values = {"board": board or None, "source_type": source_type or None,
+        values = {"board": board or None, "source_type": source_type or None, "source_id": source_id or None,
                   "storage_state": states[storage], "limit": limit + 1}
         clauses = ["m.retention_state = :storage_state"]
         if storage == "marked":
             clauses.append("m.deletion_requested_at IS NOT NULL")
         elif storage == "":
             clauses.append("m.deletion_requested_at IS NULL")
-        if board or source_type:
+        if board or source_type or source_id:
             clauses.append("o.id IS NOT NULL")
         if review == "new":
             clauses.append("r.is_relevant IS NULL")
@@ -307,8 +321,10 @@ class Catalog:
                     WHERE matching.media_id = m.id
                       AND (:board IS NULL OR json_extract(matching.metadata_json, '$.board') = :board)
                       AND (:source_type IS NULL OR matching.source_type = :source_type)
+                      AND (:source_id IS NULL OR matching.source_id = :source_id)
                       AND (instr(casefold(matching.original_name), :q) > 0
-                           OR instr(casefold(matching.source_text), :q) > 0)
+                           OR instr(casefold(matching.source_text), :q) > 0
+                           OR instr(casefold(CAST(json_extract(matching.metadata_json, '$.tags') AS TEXT)), :q) > 0)
                 )
                 OR EXISTS (
                     SELECT 1 FROM tag_session_items AS t
@@ -340,13 +356,13 @@ class Catalog:
     def _detail(self, conn, media_id):
         row = conn.execute(f"""
             SELECT {_PAGE_COLUMNS} {_PAGE_FROM} WHERE m.id = :id
-        """, {"board": None, "source_type": None, "id": media_id}).fetchone()
+        """, {"board": None, "source_type": None, "source_id": None, "id": media_id}).fetchone()
         if row is None:
             return None
 
         item = _item(row)
         occurrences = conn.execute("""
-            SELECT source_type, source_url, source_created_at, source_text, original_name, metadata_json
+            SELECT source_type, source_id, source_url, source_created_at, source_text, original_name, metadata_json
             FROM media_occurrences WHERE media_id = ? ORDER BY id
         """, (media_id,))
         item["occurrences"] = [_occurrence(record) for record in occurrences]

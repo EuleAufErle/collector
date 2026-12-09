@@ -211,6 +211,8 @@ class CollectorService:
                 self.config.queue_limit, finished_at, offset, result.warning, self.retention.paused,
             )
             if done:
+                if result.warning and result.warning != scope["last_error"]:
+                    self.log.warning('scan_partial source=%s issue=%s', scope['source_id'], result.warning)
                 self.log.debug('scan_complete source=%s scope=%s occurrences=%s next_in_ms=%s',
                                scope['source_id'], scope['scope_key'], len(result.occurrences), interval)
                 pending = None

@@ -16,7 +16,7 @@ from collector.runtime import LOG_FORMAT, request_stop, service_log
 
 
 PROJECT = Path(__file__).resolve().parents[1]
-ROLES = {"collector": ["run"], "web": ["web", "serve"]}
+ROLES = {"collector": ["run", "--no-telegram", "--no-web"], "web": ["web", "serve"]}
 GUI = Path(sys.executable).name.lower() == "pythonw.exe"
 PYTHON = Path(sys.executable).with_name("python.exe") if GUI else Path(sys.executable)
 FLAGS = subprocess.CREATE_NO_WINDOW if GUI else 0

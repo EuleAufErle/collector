@@ -38,6 +38,7 @@ class ScopeConfig:
     scope_key: str
     source_type: str
     namespace: str
+    start_at_ms: int | None = None
 
 
 @dataclass(frozen=True)

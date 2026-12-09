@@ -17,8 +17,9 @@ from .config import parse_config, read_config
 from .db import CollectorDB
 from .http import HttpClient
 from .instance import DATABASE, Instance, config_path, data_path, ensure_generation
+from .launcher import run_services, stop_services
 from .run_lock import run_lock
-from .runtime import LOG_FORMAT, request_stop, service_lock, service_log, stop_channel
+from .runtime import LAUNCHER_ROLE, LOG_FORMAT, SERVICE_ROLES, request_stop, service_lock, service_log, stop_channel
 from .service import CollectorService
 from .source import now_ms
 from .storage import LocalStorage
@@ -32,10 +33,13 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest='command', required=True)
     initialize = commands.add_parser('init', help='Initialize a project directory')
     initialize.add_argument('directory', type=Path, nargs='?', default=Path('.'), help='project directory (default: current)')
-    _config_argument(commands.add_parser('run', help='Run the collector'))
+    run = commands.add_parser('run', help='Run the collector and configured optional services')
+    _config_argument(run)
+    run.add_argument('--no-telegram', action='store_true', help='do not start the Telegram bot')
+    run.add_argument('--no-web', action='store_true', help='do not start the web interface')
     commands.add_parser('status', help='Show collection and download status')
     commands.add_parser('retry', help='Requeue a failed or unavailable job').add_argument('job_id', type=int)
-    commands.add_parser('stop', help='Stop the collector in the current directory')
+    commands.add_parser('stop', help='Stop all running services in the current directory')
     telegram = commands.add_parser('telegram', help='Run the private Telegram bot')
     telegram_commands = telegram.add_subparsers(dest='telegram_command', required=True)
     _config_argument(telegram_commands.add_parser('run'))
@@ -92,10 +96,11 @@ async def _run(config_path: Path, instance: Instance) -> None:
         instance.check()
         with (run_lock(service_lock(directory, 'collector')),
               service_log(directory, 'collector', config.log_level, current=instance.current),
-              stop_channel(directory, 'collector', current=instance.current) as stop_requested,
-              closing(CollectorDB(instance.database, existing=True)) as db):
+              closing(CollectorDB(instance.database, existing=True)) as db,
+              ExitStack() as lifecycle):
             instance.check()
             db.migrate()
+            stop_requested = lifecycle.enter_context(stop_channel(directory, 'collector', current=instance.current))
             log = logging.getLogger(__name__)
             log.info('collector_instance root=%s config=%s', directory.parent, config_path)
             next_check = 0.0
@@ -181,7 +186,7 @@ async def _initialize(root: Path) -> None:
     template = files('collector').joinpath('templates', 'instance.yaml').read_bytes()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with ExitStack() as locks:
-        for role in ('collector', 'web', 'telegram'):
+        for role in (LAUNCHER_ROLE, *SERVICE_ROLES):
             locks.enter_context(run_lock(service_lock(directory, role)))
         fresh = not (directory / DATABASE).is_file()
         with closing(CollectorDB(directory / DATABASE)) as db:
@@ -227,17 +232,21 @@ def main(argv: list[str] | None = None) -> int:
         settings = config_path(root, args.config) if hasattr(args, 'config') else None
         instance = Instance.open(root)
         if args.command == 'run':
-            asyncio.run(_run(settings, instance))
+            if args.no_telegram and args.no_web:
+                asyncio.run(_run(settings, instance))
+            else:
+                return run_services(settings, instance, web=not args.no_web, telegram=not args.no_telegram)
         elif args.command == 'telegram':
             if args.telegram_command == 'run':
                 asyncio.run(_run_telegram(settings, instance))
             else:
                 stopped = request_stop(instance.directory, 'telegram', current=instance.current)
                 print(f'telegram: {"stopped" if stopped else "already stopped"}')
-        elif args.command == 'stop' or (args.command == 'web' and args.web_command == 'stop'):
-            role = 'web' if args.command == 'web' else 'collector'
-            stopped = request_stop(instance.directory, role, current=instance.current)
-            print(f'{role}: {"stopped" if stopped else "already stopped"}')
+        elif args.command == 'stop':
+            stop_services(instance)
+        elif args.command == 'web' and args.web_command == 'stop':
+            stopped = request_stop(instance.directory, 'web', current=instance.current)
+            print(f'web: {"stopped" if stopped else "already stopped"}')
         elif args.command == 'web':
             _web(args, settings, instance)
         else:

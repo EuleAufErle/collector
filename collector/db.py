@@ -7,7 +7,7 @@ from .config import MANUAL_SOURCE_ID
 from .manual_queue import ManualQueue
 from .schema import (
     EXPORT_HISTORY_SCHEMA, INITIAL_SCHEMA, RESTORATION_SCHEMA, RETENTION_SCHEMA, REVIEW_UNDO_SCHEMA,
-    SCHEMA_VERSION, TELEGRAM_SCHEMA, THREAD_QUEUE_SCHEMA,
+    SCHEMA_VERSION, SOURCE_START_SCHEMA, TELEGRAM_SCHEMA, THREAD_QUEUE_SCHEMA,
 )
 from .thread_queue import SOURCE_ENABLED, THREAD_FIELDS, THREAD_JOIN, ThreadQueue
 
@@ -97,7 +97,7 @@ class CollectorDB:
             if version < 0 or version > SCHEMA_VERSION:
                 raise ValueError(f"Unsupported database schema version: {version}")
             scripts = (INITIAL_SCHEMA, RETENTION_SCHEMA, RESTORATION_SCHEMA, THREAD_QUEUE_SCHEMA,
-                       REVIEW_UNDO_SCHEMA, TELEGRAM_SCHEMA, EXPORT_HISTORY_SCHEMA)
+                       REVIEW_UNDO_SCHEMA, TELEGRAM_SCHEMA, EXPORT_HISTORY_SCHEMA, SOURCE_START_SCHEMA)
             for script in scripts[version:SCHEMA_VERSION]:
                 for statement in script.split(";"):
                     if statement.strip():
@@ -141,10 +141,10 @@ class CollectorDB:
             self._db.execute("UPDATE scan_scopes SET enabled = 0 WHERE enabled = 1")
             for scope in scopes:
                 self._db.execute("""
-                    INSERT INTO scan_scopes (source_id, scope_key, source_type, namespace, enabled, next_at)
-                    VALUES (?, ?, ?, ?, 1, ?)
-                    ON CONFLICT (source_id, scope_key) DO UPDATE SET enabled = 1
-                """, (scope.source_id, scope.scope_key, scope.source_type, scope.namespace, now))
+                    INSERT INTO scan_scopes (source_id, scope_key, source_type, namespace, enabled, next_at, start_at_ms)
+                    VALUES (?, ?, ?, ?, 1, ?, ?)
+                    ON CONFLICT (source_id, scope_key) DO UPDATE SET enabled = 1, start_at_ms = excluded.start_at_ms
+                """, (scope.source_id, scope.scope_key, scope.source_type, scope.namespace, now, scope.start_at_ms))
 
     def reset_interrupted(self):
         self._db.execute("UPDATE download_jobs SET state = 'waiting' WHERE state = 'downloading'")
@@ -156,6 +156,9 @@ class CollectorDB:
                     ELSE json_set(cursor_json, '$.nextListAt', ?) END
                 WHERE enabled = 1 AND source_type IN ('4chan', '2ch')
             """, (now, now))
+            self._db.execute("""
+                UPDATE scan_scopes SET next_at = ? WHERE enabled = 1 AND source_type IN ('rule34', 'e621')
+            """, (now,))
             if manual_interval is not None:
                 self._db.execute("""
                     UPDATE manual_threads SET next_at = min(next_at, ?) WHERE state = 'active'
@@ -391,7 +394,7 @@ class CollectorDB:
 
         scopes = self._db.execute("""
             SELECT source_id AS sourceId, scope_key AS scopeKey, source_type AS sourceType,
-                namespace, next_at AS nextAt, attempts, last_success_at AS lastSuccessAt,
+                namespace, start_at_ms AS startAt, next_at AS nextAt, attempts, last_success_at AS lastSuccessAt,
                 last_error AS lastError, enabled,
                 CASE WHEN enabled = 1 THEN max(0, ? - next_at) END AS overdueMs
             FROM scan_scopes ORDER BY source_id, scope_key

@@ -83,6 +83,7 @@ class TwoCh(Imageboard):
     namespace = "2ch"
     board_pattern = _BOARD
     op_fields = ("subject", "comment")
+    op_timestamp = "timestamp"
 
     def _rate_limit(self, media):
         return "2ch:origin", 2_000

@@ -1,13 +1,27 @@
 # Конфиг экземпляра Collector. Команды используют каталог data рядом с ним
 # в папке экземпляра. Ключ --config позволяет читать настройки из другого места.
 sources: []
-# Пример источника. Замените sources: [] на этот список и укажите свои доски.
+# Примеры источников. Замените sources: [] на нужные записи.
+# Для tags и artists достаточно одного совпадения в каждом заполненном списке.
 # sources:
 #   - id: fourchan
 #     type: 4chan
 #     boards: [po]
 #     poll_interval: 2m
+#     start_date: 2025-01-01
 #     thread_include: []
+#   - id: e621-feed
+#     type: e621
+#     start_date: 2025-01-01
+#     tags: [tag_a]
+#     artists: [artist_a]
+#   - id: rule34-feed
+#     type: rule34
+#     start_date: 2025-01-01
+#     tags: [tag_a]
+#     artists: [artist_a]
+#     user_id: 12345
+#     api_key_env: RULE34_API_KEY
 
 manual_threads:
   poll_interval: 2m

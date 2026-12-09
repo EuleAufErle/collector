@@ -103,6 +103,24 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         detail = (await self.client.get(f"/api/media/{reply}")).json()
         self.assertEqual(detail["thread_title"], items[reply]["thread_title"])
 
+    async def test_booru_gallery_filters_by_configured_source_and_exposes_artist_tags(self):
+        first, _ = self._media(b"fixture one")
+        second, _ = self._media(b"fixture two")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            metadata = json.dumps({"post": 101, "tags": ["tag_a", "author_a"], "artists": ["author_a"]})
+            db.executemany(
+                "UPDATE media_occurrences SET source_type = 'e621', source_id = ?, metadata_json = ? WHERE media_id = ?",
+                [("one", metadata, first), ("two", metadata, second)],
+            )
+        sources = (await self.client.get("/api/media/sources")).json()
+        self.assertEqual({row["source_id"] for row in sources}, {"one", "two"})
+        data = (await self.client.get("/api/media", params={"source_type": "e621", "source_id": "one", "q": "tag_a"})).json()
+        item, = data["items"]
+        self.assertEqual(item["id"], first)
+        self.assertEqual(item["artist_tags"], ["author_a"])
+        detail = (await self.client.get(f"/api/media/{first}")).json()
+        self.assertEqual(detail["occurrences"][0]["tags"], ["tag_a", "author_a"])
+
     async def test_status_counts_unique_saved_media_and_separate_quota_percentages(self):
         relevant, _ = self._media(b"12345")
         irrelevant, _ = self._media(b"123456")

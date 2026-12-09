@@ -13,6 +13,10 @@ SOURCE_ENABLED = f"""(o.source_id = '{MANUAL_SOURCE_ID}' OR EXISTS (
     SELECT 1 FROM scan_scopes AS s WHERE s.source_id = o.source_id AND s.enabled = 1
       AND (o.source_type NOT IN ('4chan', '2ch') OR json_type(o.metadata_json, '$.board') IS NOT 'text' OR
            s.scope_key = json_extract(o.metadata_json, '$.board'))
+      AND (o.source_type NOT IN ('rule34', 'e621') OR s.scope_key = json_extract(o.metadata_json, '$.searchScope'))
+      AND (s.start_at_ms IS NULL OR s.start_at_ms <= CASE WHEN o.source_type IN ('4chan', '2ch')
+           THEN CASE WHEN json_type(o.metadata_json, '$.threadCreatedAt') = 'integer'
+                THEN json_extract(o.metadata_json, '$.threadCreatedAt') END ELSE o.source_created_at END)
 ))"""
 CHECK_INTERVAL_MS = 5 * 60 * 1000
 

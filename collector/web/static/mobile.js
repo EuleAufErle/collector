@@ -153,10 +153,11 @@ function render() {
   const item = current;
   if (isVideo(item) && autoplay.checked) play(item, true);
   else showPoster(item);
-  const source = [item.source_type, item.board ? '/' + item.board + '/' : ''].filter(Boolean).join(' ');
+  const source = [item.source_type, item.board ? '/' + item.board + '/' : item.source_id].filter(Boolean).join(' ');
   const label = item.is_relevant === null ? 'Без оценки' : item.is_relevant ? 'Актуально' : 'Неактуально';
   const thread = item.thread_title || (item.thread ? 'Тред №' + item.thread : '');
-  find('[data-meta]').textContent = [source, thread, dates.format(item.first_saved_at), label].filter(Boolean).join(' · ');
+  const artists = item.artist_tags?.length ? 'Авторы ' + item.artist_tags.join(', ') : '';
+  find('[data-meta]').textContent = [source, thread, artists, dates.format(item.first_saved_at), label].filter(Boolean).join(' · ');
   preloaded = items[0] ? { id: items[0].id, image: prepare(items[0]) } : null;
 }
 
@@ -166,9 +167,10 @@ async function advance() {
     const query = new URLSearchParams({ kind: 'visual', order: form.elements.order.value, limit: '24' });
     const source = form.elements.source.value;
     if (source) {
-      const [type, board] = JSON.parse(source);
+      const [type, board, sourceId] = JSON.parse(source);
       query.set('source_type', type);
       if (board) query.set('board', board);
+      if (sourceId) query.set('source_id', sourceId);
     }
     if (!form.elements.rated.checked) query.set('review', 'new');
     if (nextCursor) query.set('cursor', nextCursor);
@@ -343,8 +345,8 @@ install.addEventListener('click', () => {
 request('/api/media/sources').then(sources => {
   for (const item of sources) {
     form.elements.source.add(new Option(
-      item.board ? item.source_type + ' · /' + item.board + '/' : item.source_type,
-      JSON.stringify([item.source_type, item.board]),
+      [item.source_type, item.board ? '/' + item.board + '/' : item.source_id].filter(Boolean).join(' · '),
+      JSON.stringify([item.source_type, item.board, item.source_id]),
     ));
   }
 }).catch(() => {});

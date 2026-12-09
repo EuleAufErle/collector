@@ -113,14 +113,21 @@ def _content_length(response):
     return int(value) if value and re.fullmatch(r"[0-9]{1,16}", value) else None
 
 
-async def _read_json(response, source):
+async def _read_body(response, source):
     if response.content is None or (_content_length(response) or 0) > _MAX_JSON_BYTES:
-        raise SourceError(f"{source}: missing or oversized JSON response")
+        raise SourceError(f"{source}: missing or oversized response")
     raw = bytearray()
     async for chunk in response.content.iter_chunked(_CHUNK_BYTES):
         if len(raw) + len(chunk) > _MAX_JSON_BYTES:
-            raise SourceError(f"{source}: oversized JSON response")
+            raise SourceError(f"{source}: oversized response")
         raw.extend(chunk)
+    return raw
+
+
+async def _read_json(response, source, *, empty_list=False):
+    raw = await _read_body(response, source)
+    if not raw and empty_list:
+        return []
     try:
         return json.loads(raw)
     except (ValueError, RecursionError) as error:
@@ -243,6 +250,7 @@ class Imageboard:
 
     board_pattern = _BOARD
     op_fields = ("sub", "com")
+    op_timestamp = "time"
 
     def __init__(self, options, http, now=now_ms):
         boards = options.get("boards")
@@ -255,6 +263,7 @@ class Imageboard:
             raise ValueError(f"{self.namespace}: thread_include must be a list of non-empty strings")
         self.scopes = list(dict.fromkeys(boards))
         self._thread_include = sorted({term.strip().casefold() for term in include})
+        self._start_at = options.get("start_at_ms")
         self._poll_interval_ms = options.get("poll_interval_ms", 120_000)
         self._http = http
         self._now = now
@@ -271,12 +280,19 @@ class Imageboard:
         return False
 
     def _with_title(self, opener, occurrences):
+        created_at = self._thread_created_at(opener)
+        metadata = {"threadCreatedAt": created_at} if created_at else {}
         for key in self.op_fields:
             text = _source_text(opener.get(key))
             title = " ".join(_visible_post_text(text).split())[:120] if text else ""
             if title:
-                return [replace(item, metadata={**item.metadata, "threadTitle": title}) for item in occurrences]
-        return occurrences
+                metadata["threadTitle"] = title
+                break
+        return [replace(item, metadata={**item.metadata, **metadata}) for item in occurrences] if metadata else occurrences
+
+    def _thread_created_at(self, opener):
+        timestamp = opener.get(self.op_timestamp)
+        return timestamp * 1000 if _positive_integer(timestamp) and timestamp <= _SAFE_INTEGER // 1000 else None
 
     @asynccontextmanager
     async def _response(self, url, *, headers, media=False):
@@ -314,6 +330,9 @@ class Imageboard:
                 for number, revision, replies, entry in entries:
                     if not self._includes_op(entry):
                         continue
+                    created_at = self._thread_created_at(entry)
+                    if self._start_at is not None and created_at is not None and created_at < self._start_at:
+                        continue
                     thread_id = str(number)
                     prior = state["threads"].get(thread_id, {})
                     current = {**prior, "id": number, "revision": revision, "replies": replies}
@@ -341,6 +360,14 @@ class Imageboard:
                     return []
                 document = await _read_json(response, self.namespace)
                 posts = self._thread_posts(document, board, thread["id"])
+                if self._start_at is not None:
+                    created_at = self._thread_created_at(posts[0])
+                    if created_at is None:
+                        raise SourceError(f"{self.namespace}: missing thread creation date")
+                    if created_at < self._start_at:
+                        thread["completedRevision"] = thread["revision"]
+                        thread.pop("error", None)
+                        return []
                 if not self._includes_op(posts[0]):
                     # Catalog and thread snapshots can update at different times.
                     thread["requestFull"] = True
@@ -404,12 +431,15 @@ class Imageboard:
     async def scan(self, scope_key, cursor, *, timeout_s=None, excluded_threads=()):
         if scope_key not in self.scopes:
             raise ValueError(f"{self.namespace}: unknown scope {scope_key}")
-        if cursor is not None and cursor.get("threadInclude", []) == self._thread_include:
+        if (cursor is not None and cursor.get("threadInclude", []) == self._thread_include
+                and cursor.get("startAt") == self._start_at):
             state = copy.deepcopy(cursor)
         else:
             state = {"nextListAt": 0, "threads": {}}
             if self._thread_include:
                 state["threadInclude"] = self._thread_include.copy()
+            if self._start_at is not None:
+                state["startAt"] = self._start_at
         thread = _next_thread(state["threads"], excluded_threads)
         now = self._now()
         thread_is_due = thread is not None and _thread_due(thread) <= now
@@ -451,7 +481,7 @@ class FourChan(Imageboard):
         return ("4chan:media", 2_000) if media else ("4chan:api", 1_000)
 
     def _listing_url(self, board):
-        listing = "catalog.json" if self._thread_include else "threads.json"
+        listing = "catalog.json" if self._thread_include or self._start_at is not None else "threads.json"
         return f"{_API}/{board}/{listing}"
 
     def _listing_entries(self, document):

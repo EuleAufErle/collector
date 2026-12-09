@@ -1,4 +1,4 @@
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 INITIAL_SCHEMA = """
   CREATE TABLE scan_scopes (
@@ -291,4 +291,8 @@ EXPORT_HISTORY_SCHEMA = """
   ) STRICT;
   CREATE INDEX original_purge_due ON original_purge_items(next_at) WHERE state IN ('queued', 'deleting');
   CREATE UNIQUE INDEX original_purge_active ON original_purge_items(media_id) WHERE state IN ('queued', 'deleting');
+"""
+
+SOURCE_START_SCHEMA = """
+  ALTER TABLE scan_scopes ADD COLUMN start_at_ms INTEGER;
 """

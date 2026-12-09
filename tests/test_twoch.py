@@ -9,6 +9,23 @@ from test_fourchan import Content, HTTP, Response, response_json
 
 
 class TwoChTests(unittest.IsolatedAsyncioTestCase):
+    async def test_checks_opener_date_when_catalog_omits_it(self):
+        http = HTTP()
+        cutoff = 1_700_000_000
+        adapter = TwoCh({"boards": ["pr"], "start_at_ms": cutoff * 1000}, http, now=lambda: 0)
+        http.responses.extend([
+            response_json({"threads": [{"num": 42, "posts_count": 1}]}),
+            response_json({"threads": [{"posts": [
+                {"num": 42, "timestamp": cutoff - 1},
+                {"num": 43, "timestamp": cutoff + 5, "files": [{"path": "/pr/src/42/reply.png"}]},
+            ]}], "posts_count": 1}),
+        ])
+        first = await adapter.scan("pr", None)
+        self.assertIn("42", first.cursor["threads"])
+        result = await adapter.scan("pr", first.cursor)
+        self.assertEqual(result.occurrences, [])
+        self.assertEqual(result.cursor["threads"]["42"]["completedRevision"], "0:1:0")
+
     async def test_catalog_filters_multiple_attachments_and_open(self):
         http = HTTP()
         adapter = TwoCh({"boards": ["pr"], "thread_include": ["Python"]}, http, now=lambda: 0)

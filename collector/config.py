@@ -1,16 +1,21 @@
 import re
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 import yaml
 
+from .adapters.booru import E621, Rule34
 from .adapters.fourchan import FourChan
 from .adapters.twoch import TwoCh
 from .http import HttpClient
 from .source import ScopeConfig, SourceAdapter
 
 
-_ADAPTERS = {'4chan': FourChan, '2ch': TwoCh}
+_IMAGEBOARDS = {'4chan': FourChan, '2ch': TwoCh}
+IMAGEBOARD_TYPES = frozenset(_IMAGEBOARDS)
+_ADAPTERS = {**_IMAGEBOARDS, 'rule34': Rule34, 'e621': E621}
+SOURCE_TYPES = tuple(_ADAPTERS)
 _UNITS = {'ms': 1, 's': 1000, 'm': 60_000, 'h': 3_600_000, 'd': 86_400_000}
 _MIB = 1024 * 1024
 DEFAULT_ORIGINALS_LIMIT_BYTES = 1024 * _MIB
@@ -115,6 +120,19 @@ def _duration(value: object, name: str) -> int:
     return _integer(int(match[1]) * _UNITS[match[2]], f'{name} in milliseconds', 1, 2_147_483_647)
 
 
+def _start_date(value, source_id):
+    if value is None:
+        return None
+    if isinstance(value, str) and re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', value):
+        try:
+            value = date.fromisoformat(value)
+        except ValueError:
+            pass
+    if type(value) is not date:
+        raise ValueError(f'{source_id}.start_date must be a calendar date in YYYY-MM-DD format')
+    return (value - date(1970, 1, 1)).days * 86_400_000
+
+
 def read_config(path: Path, http: HttpClient) -> Config:
     return parse_config(path.read_text(encoding='utf-8-sig'), http)
 
@@ -170,11 +188,12 @@ def parse_config(content: str, http: HttpClient) -> Config:
         if factory is None:
             raise ValueError(f'unknown adapter type for {source_id}: {source_type}')
         interval = _duration(options.get('poll_interval', '2m'), f'{source_id}.poll_interval')
-        adapter = factory(dict(options, poll_interval_ms=interval), http)
+        start_at = _start_date(options.get('start_date'), source_id)
+        adapter = factory(dict(options, poll_interval_ms=interval, start_at_ms=start_at), http)
         sources[source_id] = SourceConfig(adapter, interval, *_quota(options, source_id))
         for scope_key in adapter.scopes:
             key = (adapter.namespace, scope_key)
-            scopes.setdefault(key, ScopeConfig(source_id, scope_key, source_type, adapter.namespace))
+            scopes.setdefault(key, ScopeConfig(source_id, scope_key, source_type, adapter.namespace, start_at))
 
     return Config(
         sources, list(scopes.values()),
@@ -188,6 +207,6 @@ def parse_config(content: str, http: HttpClient) -> Config:
         protect_relevant=protect_relevant(data),
         log_level=log_level(data),
         manual_threads=manual,
-        manual_adapters={name: factory({'boards': ['b']}, http) for name, factory in _ADAPTERS.items()},
+        manual_adapters={name: factory({'boards': ['b']}, http) for name, factory in _IMAGEBOARDS.items()},
         telegram=telegram,
     )

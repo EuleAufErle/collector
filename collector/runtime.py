@@ -1,4 +1,6 @@
 import logging
+import os
+import re
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -11,6 +13,9 @@ from .run_lock import run_lock
 
 
 LOG_FORMAT = '%(asctime)s %(levelname)s %(name)s %(message)s'
+SERVICE_ROLES = ('collector', 'web', 'telegram')
+LAUNCHER_ROLE = 'launcher'
+LAUNCHER_TOKEN_ENV = 'COLLECTOR_LAUNCHER_TOKEN'
 
 
 @contextmanager
@@ -55,16 +60,32 @@ def service_lock(directory: Path, role: str) -> Path:
     return directory / ('.run-lock.sqlite' if role == 'collector' else f'.{role}-lock.sqlite')
 
 
+def active_token(directory: Path, role: str):
+    return _token(directory / f'.{role}-active')
+
+
+def signal_stop(directory: Path, role: str, token: str):
+    _write_marker(directory / f'.{role}-stop', token)
+
+
 @contextmanager
-def stop_channel(directory: Path, role: str, *, current=lambda: True):
+def stop_channel(directory: Path, role: str, *, current=lambda: True, token=None):
     active = directory / f'.{role}-active'
     request = directory / f'.{role}-stop'
-    token = uuid4().hex
+    launcher = os.environ.get(LAUNCHER_TOKEN_ENV, '') if role in SERVICE_ROLES else ''
+    if launcher and not re.fullmatch(r'[a-f0-9]{32}', launcher):
+        raise ValueError('Invalid Collector launcher token')
+    token = token or launcher or uuid4().hex
     if not current():
         raise RuntimeError(f'Collector instance was replaced: {directory.parent}')
     _write_marker(active, token)
     try:
-        yield lambda: not current() or _token(request) == token
+        def stopping():
+            return (not current() or _token(request) == token
+                    or (bool(launcher) and (active_token(directory, LAUNCHER_ROLE) != launcher
+                                            or _token(directory / f'.{LAUNCHER_ROLE}-stop') == launcher)))
+
+        yield stopping
     finally:
         if current() and _token(active) == token:
             active.unlink(missing_ok=True)
@@ -97,7 +118,7 @@ def request_stop(directory: Path, role: str, timeout=45, *, current=lambda: True
         return False
     if token is None:
         raise RuntimeError(f'{role} holds its lock but has no active stop channel')
-    _write_marker(directory / f'.{role}-stop', token)
+    signal_stop(directory, role, token)
     while time.monotonic() < deadline:
         if not current():
             return True

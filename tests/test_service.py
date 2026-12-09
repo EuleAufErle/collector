@@ -1,6 +1,8 @@
 import asyncio
+import importlib.util
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -8,6 +10,7 @@ import tempfile
 import unittest
 from contextlib import asynccontextmanager, closing
 from pathlib import Path
+from time import monotonic, sleep
 
 from collector.cli import main
 from collector.config import Config, SourceConfig, read_config
@@ -190,6 +193,107 @@ class CliTests(unittest.TestCase):
         env = os.environ | {'PYTHONPATH': str(Path(__file__).resolve().parents[1])}
         return subprocess.run([sys.executable, '-m', 'collector', *args], cwd=root, env=env,
                               text=True, encoding='utf-8', capture_output=True, timeout=15)
+
+    def _background(self, root, module_path, *args):
+        env = os.environ | {'PYTHONPATH': os.pathsep.join((str(module_path), str(Path(__file__).resolve().parents[1])))}
+        process = subprocess.Popen([sys.executable, '-m', 'collector', *args], cwd=root, env=env,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def cleanup():
+            if process.poll() is None:
+                try:
+                    self._command(root, 'stop')
+                    process.wait(timeout=6)
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+                        process.wait()
+
+        self.addCleanup(cleanup)
+        return process
+
+    def _wait_running(self, process, predicate):
+        deadline = monotonic() + 12
+        while not predicate():
+            self.assertIsNone(process.poll(), 'Collector exited during startup')
+            self.assertLess(monotonic(), deadline, 'Collector did not start in time')
+            sleep(0.05)
+
+    @unittest.skipUnless(all(importlib.util.find_spec(name) for name in ('starlette', 'uvicorn', 'argon2', 'PIL')),
+                         'Web extra required')
+    def test_run_flags_and_stop_all_for_the_current_instance(self):
+        from collector.web.auth import hash_key
+
+        parent = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='collector-launcher-')))
+        first, second = parent / 'first', parent / 'second'
+        # Exercise the real Telegram entry point without connecting to Telegram.
+        (parent / 'sitecustomize.py').write_text(
+            'from asyncio import Event\n'
+            'from collector.telegram import TelegramBot\n'
+            'async def idle(self):\n    await Event().wait()\n'
+            'TelegramBot.run = idle\n', encoding='utf-8',
+        )
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1', 0))
+            port = listener.getsockname()[1]
+        config = (f'sources: []\nweb:\n  port: {port}\n  auth:\n    login: owner\n'
+                  f'    key_hash: "{hash_key("test-only launcher fixture secret")}"\ntelegram:\n'
+                  '  token: "123456:fixture-only-test-token"\n  owner_user_id: 123456\n')
+        for root in (first, second):
+            self.assertEqual(main(['init', str(root)]), 0)
+            (root / 'collector.yaml').write_text(config, encoding='utf-8')
+
+        def active(root, role):
+            return (root / 'data' / f'.{role}-active').is_file()
+
+        def web_ready():
+            with socket.socket() as connection:
+                connection.settimeout(0.25)
+                return connection.connect_ex(('127.0.0.1', port)) == 0
+
+        other = self._background(second, parent, 'telegram', 'run')
+        self._wait_running(other, lambda: active(second, 'telegram'))
+        cases = (((), ('web', 'telegram')), (('--no-telegram',), ('web',)),
+                 (('--no-web',), ('telegram',)), (('--no-telegram', '--no-web'), ()))
+        for flags, optional in cases:
+            with self.subTest(flags=flags):
+                process = self._background(first, parent, 'run', *flags)
+                expected = {'collector', *optional}
+                self._wait_running(process, lambda: all(active(first, role) for role in expected))
+                if 'web' in expected:
+                    self._wait_running(process, web_ready)
+                for role in {'web', 'telegram'} - expected:
+                    self.assertFalse(active(first, role))
+                result = self._command(first, 'stop')
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(process.wait(timeout=6), 0)
+                self.assertFalse(any(active(first, role) for role in ('launcher', 'collector', 'web', 'telegram')))
+                self.assertTrue(active(second, 'telegram'))
+                self.assertIsNone(other.poll())
+
+        with socket.socket() as blocked:
+            blocked.bind(('127.0.0.1', 0))
+            blocked.listen()
+            busy_port = blocked.getsockname()[1]
+            (first / 'collector.yaml').write_text(config.replace(f'port: {port}', f'port: {busy_port}'), encoding='utf-8')
+            failed = self._background(first, parent, 'run')
+            self.assertEqual(failed.wait(timeout=12), 1)
+            self.assertFalse(any(active(first, role) for role in ('launcher', 'collector', 'web', 'telegram')))
+            self.assertIsNone(other.poll())
+
+        result = self._command(second, 'stop')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(other.wait(timeout=6), 0)
+        self.assertFalse(active(second, 'telegram'))
+
+    def test_default_run_works_with_an_unconfigured_web_and_bot(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='collector-only-')))
+        self.assertEqual(main(['init', str(root)]), 0)
+        process = self._background(root, root, 'run')
+        self._wait_running(process, lambda: (root / 'data' / '.collector-active').is_file())
+        result = self._command(root, 'stop')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(process.wait(timeout=6), 0)
 
     def test_instances_keep_separate_queues_and_ignore_parent_configuration(self):
         with tempfile.TemporaryDirectory(prefix='collector-instances-') as directory:

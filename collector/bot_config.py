@@ -7,13 +7,19 @@ from tempfile import NamedTemporaryFile
 
 import yaml
 
-from .config import ConfigLoader, POLICY_FIELDS, parse_config
+from .config import ConfigLoader, IMAGEBOARD_TYPES, POLICY_FIELDS, SOURCE_TYPES, parse_config
 
 
-SOURCE_FIELDS = (*POLICY_FIELDS, 'boards', 'thread_include')
 POLICY_DEFAULTS = {
     'poll_interval': '2m', 'originals_limit_mib': 1024, 'removal_batch_percent': 20, 'archive_limit_percent': 50,
 }
+
+
+def source_fields(source_type):
+    fields = ('boards', 'thread_include') if source_type in IMAGEBOARD_TYPES else ('tags', 'artists')
+    if source_type == 'rule34':
+        fields += ('user_id', 'api_key_env')
+    return (*fields, 'start_date', *POLICY_FIELDS)
 
 
 class BotConfig:
@@ -37,10 +43,20 @@ class BotConfig:
     @staticmethod
     def _change(data, action, target, value):
         sources = data['sources']
-        if action == 'add':
+        if action in {'add', 'replace'}:
+            if value['type'] not in SOURCE_TYPES:
+                raise ValueError('Выберите доступный тип источника.')
             if any(source['id'] == value['id'] for source in sources):
                 raise ValueError('Такой ID уже используется.')
-            sources.append(value)
+            if action == 'add':
+                sources.append(value)
+            else:
+                for index, source in enumerate(sources):
+                    if source['id'] == target:
+                        sources[index] = value
+                        break
+                else:
+                    raise ValueError('Источник уже отсутствует.')
         elif action == 'manual':
             name, chosen = value
             if name not in POLICY_FIELDS:
@@ -54,7 +70,7 @@ class BotConfig:
                 sources.remove(source)
             else:
                 name, chosen = value
-                if name not in SOURCE_FIELDS:
+                if name not in source_fields(source['type']):
                     raise ValueError('Этот параметр источника недоступен.')
                 source[name] = chosen
 
@@ -88,12 +104,12 @@ class BotConfig:
             if yaml.load(formatted, Loader=ConfigLoader) != expected:
                 raise ValueError('Изменение затронуло связанные настройки YAML.')
             self.db.validate_scopes(candidate.scopes)
-            if action in {'add', 'edit'}:
-                affected = value['id'] if action == 'add' else target
+            if action in {'add', 'edit', 'replace'}:
+                affected = value['id'] if action in {'add', 'replace'} else target
                 source = next(item for item in expected['sources'] if item['id'] == affected)
                 peers = [item for item in expected['sources']
                          if item['id'] != affected and item['type'] == source['type']]
-                if any(set(source['boards']).intersection(item['boards']) for item in peers):
+                if source['type'] in IMAGEBOARD_TYPES and any(set(source['boards']).intersection(item['boards']) for item in peers):
                     raise ValueError('Доска уже используется другим источником.')
         except ValueError:
             raise
